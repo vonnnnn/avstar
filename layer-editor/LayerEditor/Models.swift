@@ -1,0 +1,248 @@
+import SwiftUI
+import UIKit
+
+enum EditState: Int, CaseIterable, Identifiable {
+    case sleep = 0, locked = 1, unlock = 2
+    var id: Int { rawValue }
+    var title: String { ["熄屏", "锁屏", "解锁"][rawValue] }
+    var camlName: String { ["Sleep", "Locked", "Unlock"][rawValue] }
+}
+
+enum LayerKind: String, Codable { case image, text, shape }
+
+struct LayerState: Codable, Equatable {
+    var x: Double; var y: Double; var w: Double; var h: Double
+    var rotation: Double; var opacity: Double
+    static func lerp(_ a: LayerState, _ b: LayerState, _ t: Double) -> LayerState {
+        func m(_ u: Double, _ v: Double) -> Double { u + (v - u) * t }
+        return LayerState(x: m(a.x, b.x), y: m(a.y, b.y), w: m(a.w, b.w),
+                          h: m(a.h, b.h), rotation: m(a.rotation, b.rotation),
+                          opacity: m(a.opacity, b.opacity))
+    }
+}
+
+struct LayerItem: Identifiable, Codable, Equatable {
+    var id = UUID()
+    var name: String
+    var kind: LayerKind
+    var hidden = false
+    var foreground = false
+    var imageFile: String? = nil
+    var text = "文字"
+    var fontSize: Double = 56
+    var colorHex = "#FFFFFF"
+    var color2Hex = "#7C3AED"
+    var gradient = true
+    var cornerRadius: Double = 24
+    var sleep: LayerState
+    var locked: LayerState
+    var unlock: LayerState
+
+    func state(_ s: EditState) -> LayerState {
+        switch s { case .sleep: return sleep; case .locked: return locked; case .unlock: return unlock }
+    }
+    mutating func setState(_ s: EditState, _ v: LayerState) {
+        switch s { case .sleep: sleep = v; case .locked: locked = v; case .unlock: unlock = v }
+    }
+    func interpolated(_ v: Double) -> LayerState {
+        if v <= 1 { return .lerp(sleep, locked, max(0, v)) }
+        return .lerp(locked, unlock, min(1, v - 1))
+    }
+}
+
+struct Project: Codable, Equatable {
+    var name = "我的壁纸"
+    var bgHex = "#0B0B10"
+    var layers: [LayerItem] = []
+}
+
+extension Color {
+    init(hex: String) {
+        var s = hex.trimmingCharacters(in: .whitespaces)
+        if s.hasPrefix("#") { s.removeFirst() }
+        var v: UInt64 = 0
+        Scanner(string: s).scanHexInt64(&v)
+        let r = Double((v >> 16) & 0xFF) / 255
+        let g = Double((v >> 8) & 0xFF) / 255
+        let b = Double(v & 0xFF) / 255
+        self.init(red: r, green: g, blue: b)
+    }
+    var hexString: String {
+        let ui = UIColor(self)
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        ui.getRed(&r, green: &g, blue: &b, alpha: &a)
+        return String(format: "#%02X%02X%02X", Int(r * 255), Int(g * 255), Int(b * 255))
+    }
+}
+
+extension UIColor {
+    convenience init(hex: String) {
+        var s = hex.trimmingCharacters(in: .whitespaces)
+        if s.hasPrefix("#") { s.removeFirst() }
+        var v: UInt64 = 0
+        Scanner(string: s).scanHexInt64(&v)
+        self.init(red: CGFloat((v >> 16) & 0xFF) / 255,
+                  green: CGFloat((v >> 8) & 0xFF) / 255,
+                  blue: CGFloat(v & 0xFF) / 255, alpha: 1)
+    }
+    var rgbString: String {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        getRed(&r, green: &g, blue: &b, alpha: &a)
+        return String(format: "%.4f %.4f %.4f", r, g, b)
+    }
+}
+
+final class Store: ObservableObject {
+    @Published var project: Project { didSet { scheduleSave() } }
+    @Published var selectedID: UUID?
+    @Published var editState: EditState = .locked
+    @Published var previewValue: Double? = nil
+    private var saveWork: DispatchWorkItem?
+    private var imageCache: [String: UIImage] = [:]
+
+    static var docs: URL { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0] }
+    static var projectURL: URL { docs.appendingPathComponent("project.json") }
+    static var imagesDir: URL { docs.appendingPathComponent("images", isDirectory: true) }
+
+    init() {
+        if let data = try? Data(contentsOf: Self.projectURL),
+           let p = try? JSONDecoder().decode(Project.self, from: data) {
+            project = p
+        } else {
+            project = Self.sample()
+        }
+        selectedID = project.layers.last?.id
+    }
+
+    static func sample() -> Project {
+        let shapeState = LayerState(x: 215, y: 640, w: 340, h: 420, rotation: 0, opacity: 1)
+        var shape = LayerItem(name: "渐变", kind: .shape,
+                              sleep: LayerState(x: 215, y: 980, w: 340, h: 420, rotation: -12, opacity: 0),
+                              locked: shapeState,
+                              unlock: LayerState(x: 215, y: 560, w: 400, h: 500, rotation: 8, opacity: 1))
+        shape.colorHex = "#312E81"; shape.color2Hex = "#DB2777"; shape.cornerRadius = 170
+        let textState = LayerState(x: 215, y: 470, w: 360, h: 90, rotation: 0, opacity: 1)
+        var text = LayerItem(name: "文字", kind: .text,
+                             sleep: LayerState(x: 215, y: 470, w: 300, h: 75, rotation: 0, opacity: 0),
+                             locked: textState,
+                             unlock: LayerState(x: 215, y: 400, w: 400, h: 100, rotation: 0, opacity: 1))
+        text.text = "上滑解锁"; text.fontSize = 54
+        return Project(name: "我的壁纸", bgHex: "#0B0B10", layers: [shape, text])
+    }
+
+    private func scheduleSave() {
+        saveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.saveNow() }
+        saveWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+    }
+    func saveNow() {
+        if let data = try? JSONEncoder().encode(project) {
+            try? data.write(to: Self.projectURL, options: .atomic)
+        }
+    }
+    func newProject() {
+        project = Project(name: "我的壁纸", bgHex: "#0B0B10", layers: [])
+        selectedID = nil
+        editState = .locked
+        previewValue = nil
+        saveNow()
+    }
+
+    var selectedIndex: Int? { project.layers.firstIndex { $0.id == selectedID } }
+
+    func image(for layer: LayerItem) -> UIImage? {
+        guard let file = layer.imageFile else { return nil }
+        if let cached = imageCache[file] { return cached }
+        let url = Self.imagesDir.appendingPathComponent(file)
+        guard let img = UIImage(contentsOfFile: url.path) else { return nil }
+        imageCache[file] = img
+        return img
+    }
+
+    @discardableResult
+    func storeImage(data: Data) -> String? {
+        guard let img = UIImage(data: data) else { return nil }
+        try? FileManager.default.createDirectory(at: Self.imagesDir, withIntermediateDirectories: true)
+        let name = UUID().uuidString + ".png"
+        let url = Self.imagesDir.appendingPathComponent(name)
+        guard let png = img.pngData(), (try? png.write(to: url)) != nil else { return nil }
+        imageCache[name] = img
+        return name
+    }
+
+    func addImage(data: Data) {
+        guard let file = storeImage(data: data), let img = imageCache[file] else { return }
+        let aspect = img.size.height / max(1, img.size.width)
+        let w = 320.0
+        let h = min(760.0, w * Double(aspect))
+        let locked = LayerState(x: 215, y: 500, w: w, h: h, rotation: 0, opacity: 1)
+        var layer = LayerItem(name: "图片 \(project.layers.filter { $0.kind == .image }.count + 1)",
+                              kind: .image,
+                              sleep: LayerState(x: 215, y: 500, w: w * 0.85, h: h * 0.85, rotation: 0, opacity: 0),
+                              locked: locked,
+                              unlock: LayerState(x: 215, y: 470, w: w * 1.12, h: h * 1.12, rotation: 0, opacity: 1))
+        layer.imageFile = file
+        project.layers.append(layer)
+        selectedID = layer.id
+    }
+
+    func replaceImage(layerID: UUID, data: Data) {
+        guard let file = storeImage(data: data),
+              let i = project.layers.firstIndex(where: { $0.id == layerID }) else { return }
+        project.layers[i].imageFile = file
+    }
+
+    func addText() {
+        let locked = LayerState(x: 215, y: 480, w: 340, h: 90, rotation: 0, opacity: 1)
+        var layer = LayerItem(name: "文字", kind: .text,
+                              sleep: LayerState(x: 215, y: 480, w: 300, h: 80, rotation: 0, opacity: 0),
+                              locked: locked, unlock: locked)
+        layer.text = "文字"
+        project.layers.append(layer)
+        selectedID = layer.id
+    }
+
+    func addShape() {
+        let locked = LayerState(x: 215, y: 520, w: 280, h: 280, rotation: 0, opacity: 1)
+        var layer = LayerItem(name: "形状", kind: .shape,
+                              sleep: LayerState(x: 215, y: 520, w: 240, h: 240, rotation: -10, opacity: 0),
+                              locked: locked,
+                              unlock: LayerState(x: 215, y: 500, w: 320, h: 320, rotation: 10, opacity: 1))
+        layer.colorHex = "#2563EB"; layer.color2Hex = "#7C3AED"
+        project.layers.append(layer)
+        selectedID = layer.id
+    }
+
+    func duplicate(_ id: UUID) {
+        guard let i = project.layers.firstIndex(where: { $0.id == id }) else { return }
+        var copy = project.layers[i]
+        copy.id = UUID()
+        copy.name += " 副本"
+        for s in EditState.allCases {
+            var st = copy.state(s); st.x += 18; st.y += 18; copy.setState(s, st)
+        }
+        project.layers.insert(copy, at: i + 1)
+        selectedID = copy.id
+    }
+
+    func delete(_ id: UUID) {
+        project.layers.removeAll { $0.id == id }
+        if selectedID == id { selectedID = project.layers.last?.id }
+    }
+
+    func move(_ id: UUID, by offset: Int) {
+        guard let i = project.layers.firstIndex(where: { $0.id == id }) else { return }
+        let j = i + offset
+        guard project.layers.indices.contains(j) else { return }
+        project.layers.swapAt(i, j)
+    }
+
+    func copyCurrentStateToOthers() {
+        guard let i = selectedIndex else { return }
+        let v = project.layers[i].state(editState)
+        for s in EditState.allCases where s != editState {
+            project.layers[i].setState(s, v)
+        }
+    }
+}
