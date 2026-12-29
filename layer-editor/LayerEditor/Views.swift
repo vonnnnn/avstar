@@ -10,6 +10,9 @@ struct ContentView: View {
     @State private var showInspector = false
     @State private var showExport = false
     @State private var confirmNew = false
+    @State private var confirmSample = false
+    @State private var showAddMenu = false
+    @State private var showPhotoPicker = false
     @State private var playing = false
 
     var body: some View {
@@ -22,7 +25,7 @@ struct ContentView: View {
                 .padding(.horizontal, 16)
                 .onChange(of: store.editState) { _ in store.previewValue = nil }
 
-                CanvasView(store: store)
+                CanvasView(store: store, onAddLayer: { showAddMenu = true })
                     .padding(.horizontal, 16)
 
                 previewBar
@@ -34,7 +37,10 @@ struct ContentView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button { confirmNew = true } label: { Image(systemName: "doc.badge.plus") }
+                    Menu {
+                        Button("新建项目") { confirmNew = true }
+                        Button("载入示例") { confirmSample = true }
+                    } label: { Image(systemName: "doc.badge.plus") }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("导出") { showExport = true }
@@ -45,6 +51,17 @@ struct ContentView: View {
                 Button("新建项目", role: .destructive) { store.newProject() }
                 Button("取消", role: .cancel) {}
             }
+            .confirmationDialog("载入示例会替换当前项目", isPresented: $confirmSample, titleVisibility: .visible) {
+                Button("载入示例", role: .destructive) { store.loadSample() }
+                Button("取消", role: .cancel) {}
+            }
+            .confirmationDialog("添加图层", isPresented: $showAddMenu, titleVisibility: .visible) {
+                Button("图片") { showPhotoPicker = true }
+                Button("文字") { store.addText() }
+                Button("形状") { store.addShape() }
+                Button("取消", role: .cancel) {}
+            }
+            .photosPicker(isPresented: $showPhotoPicker, selection: $photoItem, matching: .images)
             .sheet(isPresented: $showLayers) { LayersSheet(store: store) }
             .sheet(isPresented: $showInspector) {
                 InspectorSheet(store: store, onReplaceImage: { id in
@@ -112,9 +129,7 @@ struct ContentView: View {
 
     private var toolbar: some View {
         HStack(spacing: 4) {
-            PhotosPicker(selection: $photoItem, matching: .images) {
-                toolLabel("photo", "图片")
-            }
+            Button { showPhotoPicker = true } label: { toolLabel("photo", "图片") }
             Button { store.addText() } label: { toolLabel("textformat", "文字") }
             Button { store.addShape() } label: { toolLabel("square.on.circle", "形状") }
             Button { showLayers = true } label: { toolLabel("square.3.layers.3d", "图层") }
@@ -137,6 +152,7 @@ struct ContentView: View {
 
 struct CanvasView: View {
     @ObservedObject var store: Store
+    var onAddLayer: () -> Void = {}
 
     var body: some View {
         GeometryReader { geo in
@@ -153,9 +169,15 @@ struct CanvasView: View {
                     if !layer.hidden { LayerView(store: store, layer: layer, scale: scale) }
                 }
                 if store.project.layers.isEmpty {
-                    Text("添加图片、文字或形状")
-                        .foregroundStyle(.white.opacity(0.65))
-                        .font(.callout)
+                    Button(action: onAddLayer) {
+                        Label("添加图层", systemImage: "plus")
+                            .font(.headline)
+                            .padding(.horizontal, 28)
+                            .padding(.vertical, 14)
+                            .background(Color.white)
+                            .foregroundStyle(Color.black)
+                            .clipShape(Capsule())
+                    }
                 }
             }
             .frame(width: w, height: h)

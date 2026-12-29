@@ -76,8 +76,8 @@ workflows:
           /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" build_ipa/Payload/LayerEditor.app/Info.plist
           /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" build_ipa/Payload/LayerEditor.app/Info.plist
           codesign --force --deep --sign - build_ipa/Payload/LayerEditor.app
-          (cd build_ipa && zip -qry ../le.ipa Payload)
-          ls -lh le.ipa
+          (cd build_ipa && zip -qry ../le2.ipa Payload)
+          ls -lh le2.ipa
     artifacts:
-      - layer-editor/le.ipa
+      - layer-editor/le2.ipa
       - /tmp/xcodebuild_logs/*.log

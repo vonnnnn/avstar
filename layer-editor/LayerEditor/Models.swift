@@ -114,20 +114,39 @@ final class Store: ObservableObject {
         selectedID = project.layers.last?.id
     }
 
+    // Built-in example: no layer ever changes position, so nothing flies in.
+    // Shape fades in on wake, then rotates/scales in place on unlock.
+    // Two text layers cross-fade at the same spot on unlock.
     static func sample() -> Project {
-        let shapeState = LayerState(x: 215, y: 640, w: 340, h: 420, rotation: 0, opacity: 1)
+        let shapeBase = LayerState(x: 215, y: 570, w: 340, h: 420, rotation: 0, opacity: 1)
+        var shapeSleep = shapeBase; shapeSleep.opacity = 0
+        var shapeUnlock = shapeBase
+        shapeUnlock.w = 380; shapeUnlock.h = 470; shapeUnlock.rotation = 8
         var shape = LayerItem(name: "渐变", kind: .shape,
-                              sleep: LayerState(x: 215, y: 980, w: 340, h: 420, rotation: -12, opacity: 0),
-                              locked: shapeState,
-                              unlock: LayerState(x: 215, y: 560, w: 400, h: 500, rotation: 8, opacity: 1))
+                              sleep: shapeSleep, locked: shapeBase, unlock: shapeUnlock)
         shape.colorHex = "#312E81"; shape.color2Hex = "#DB2777"; shape.cornerRadius = 170
-        let textState = LayerState(x: 215, y: 470, w: 360, h: 90, rotation: 0, opacity: 1)
-        var text = LayerItem(name: "文字", kind: .text,
-                             sleep: LayerState(x: 215, y: 470, w: 300, h: 75, rotation: 0, opacity: 0),
-                             locked: textState,
-                             unlock: LayerState(x: 215, y: 400, w: 400, h: 100, rotation: 0, opacity: 1))
-        text.text = "上滑解锁"; text.fontSize = 54
-        return Project(name: "我的壁纸", bgHex: "#0B0B10", layers: [shape, text])
+
+        let textBase = LayerState(x: 215, y: 570, w: 360, h: 90, rotation: 0, opacity: 1)
+        var textSleep = textBase; textSleep.opacity = 0
+        var textUnlock = textBase; textUnlock.opacity = 0
+        var textA = LayerItem(name: "文字一", kind: .text,
+                              sleep: textSleep, locked: textBase, unlock: textUnlock)
+        textA.text = "上滑解锁"; textA.fontSize = 54
+
+        var textBLocked = textBase; textBLocked.opacity = 0
+        var textB = LayerItem(name: "文字二", kind: .text,
+                              sleep: textSleep, locked: textBLocked, unlock: textBase)
+        textB.text = "解锁了"; textB.fontSize = 54
+
+        return Project(name: "示例", bgHex: "#0B0B10", layers: [shape, textA, textB])
+    }
+
+    func loadSample() {
+        project = Self.sample()
+        selectedID = project.layers.last?.id
+        editState = .locked
+        previewValue = nil
+        saveNow()
     }
 
     private func scheduleSave() {
@@ -176,12 +195,10 @@ final class Store: ObservableObject {
         let aspect = img.size.height / max(1, img.size.width)
         let w = 320.0
         let h = min(760.0, w * Double(aspect))
-        let locked = LayerState(x: 215, y: 500, w: w, h: h, rotation: 0, opacity: 1)
+        // All three states start identical: a new layer never flies in.
+        let base = LayerState(x: 215, y: 500, w: w, h: h, rotation: 0, opacity: 1)
         var layer = LayerItem(name: "图片 \(project.layers.filter { $0.kind == .image }.count + 1)",
-                              kind: .image,
-                              sleep: LayerState(x: 215, y: 500, w: w * 0.85, h: h * 0.85, rotation: 0, opacity: 0),
-                              locked: locked,
-                              unlock: LayerState(x: 215, y: 470, w: w * 1.12, h: h * 1.12, rotation: 0, opacity: 1))
+                              kind: .image, sleep: base, locked: base, unlock: base)
         layer.imageFile = file
         project.layers.append(layer)
         selectedID = layer.id
@@ -194,21 +211,18 @@ final class Store: ObservableObject {
     }
 
     func addText() {
-        let locked = LayerState(x: 215, y: 480, w: 340, h: 90, rotation: 0, opacity: 1)
+        let base = LayerState(x: 215, y: 480, w: 340, h: 90, rotation: 0, opacity: 1)
         var layer = LayerItem(name: "文字", kind: .text,
-                              sleep: LayerState(x: 215, y: 480, w: 300, h: 80, rotation: 0, opacity: 0),
-                              locked: locked, unlock: locked)
+                              sleep: base, locked: base, unlock: base)
         layer.text = "文字"
         project.layers.append(layer)
         selectedID = layer.id
     }
 
     func addShape() {
-        let locked = LayerState(x: 215, y: 520, w: 280, h: 280, rotation: 0, opacity: 1)
+        let base = LayerState(x: 215, y: 520, w: 280, h: 280, rotation: 0, opacity: 1)
         var layer = LayerItem(name: "形状", kind: .shape,
-                              sleep: LayerState(x: 215, y: 520, w: 240, h: 240, rotation: -10, opacity: 0),
-                              locked: locked,
-                              unlock: LayerState(x: 215, y: 500, w: 320, h: 320, rotation: 10, opacity: 1))
+                              sleep: base, locked: base, unlock: base)
         layer.colorHex = "#2563EB"; layer.color2Hex = "#7C3AED"
         project.layers.append(layer)
         selectedID = layer.id
