@@ -61,6 +61,7 @@ struct LELayerItem: Identifiable, Codable, Equatable {
     var transition: LETransition = .follow
     var springStiffness: Double = 300
     // Emitter (particle) settings
+    var emitterEnabled = true
     var particleSymbol: LEParticleSymbol = .sparkle
     var birthRate: Double = 20
     var particleVelocity: Double = 60
@@ -308,6 +309,16 @@ final class LEStore: ObservableObject {
         selectedID = layer.id
     }
 
+    /// The (first) particle layer, if any. The toolbar particle button
+    /// selects/opens this instead of stacking another full-screen emitter.
+    var emitterLayer: LELayerItem? { project.layers.first { $0.kind == .emitter } }
+
+    func setEmitterEnabled(_ id: UUID, _ on: Bool) {
+        guard let i = project.layers.firstIndex(where: { $0.id == id }) else { return }
+        project.layers[i].emitterEnabled = on
+        saveNow()
+    }
+
     func duplicate(_ id: UUID) {
         guard let i = project.layers.firstIndex(where: { $0.id == id }) else { return }
         var copy = project.layers[i]
@@ -367,7 +378,7 @@ extension LELayerItem {
     enum CodingKeys: String, CodingKey {
         case id, name, kind, hidden, foreground, imageFile, text, fontSize
         case colorHex, color2Hex, gradient, cornerRadius, transition, springStiffness
-        case particleSymbol, birthRate, particleVelocity, emissionDirection
+        case emitterEnabled, particleSymbol, birthRate, particleVelocity, emissionDirection
         case emissionSpread, particleSize, particleLifetime
         case sleep, locked, unlock
     }
@@ -387,6 +398,7 @@ extension LELayerItem {
         cornerRadius = try c.decodeIfPresent(Double.self, forKey: .cornerRadius) ?? 24
         transition = try c.decodeIfPresent(LETransition.self, forKey: .transition) ?? .follow
         springStiffness = try c.decodeIfPresent(Double.self, forKey: .springStiffness) ?? 300
+        emitterEnabled = try c.decodeIfPresent(Bool.self, forKey: .emitterEnabled) ?? true
         particleSymbol = try c.decodeIfPresent(LEParticleSymbol.self, forKey: .particleSymbol) ?? .sparkle
         birthRate = try c.decodeIfPresent(Double.self, forKey: .birthRate) ?? 20
         particleVelocity = try c.decodeIfPresent(Double.self, forKey: .particleVelocity) ?? 60

@@ -20,7 +20,8 @@ enum TendiesExporter {
     static let fgCA = "7400.WWDC_2022_Floating-390w-844h@3x~iphone.ca"
 
     static func export(project: LEProject, store: LEStore, fileName: String) throws -> URL {
-        let visible = project.layers.filter { !$0.hidden }
+        // Hidden layers and switched-off particle layers export nothing.
+        let visible = project.layers.filter { !$0.hidden && !($0.kind == .emitter && !$0.emitterEnabled) }
         let bgLayers = visible.filter { !$0.foreground }
         let fgLayers = visible.filter { $0.foreground }
 
@@ -246,6 +247,11 @@ enum TendiesExporter {
             case .emitter:
                 if layer.particleSymbol == .custom, let src = store.image(for: layer) {
                     src.draw(in: rect)
+                } else if layer.particleSymbol == .sparkle {
+                    // 光点 is a filled dot in preview; export the same dot
+                    // (white, tinted by the cell color), not a sparkle glyph.
+                    UIColor.white.setFill()
+                    UIBezierPath(ovalIn: rect.insetBy(dx: rect.width * 0.08, dy: rect.height * 0.08)).fill()
                 } else {
                     let cfg = UIImage.SymbolConfiguration(pointSize: min(targetW, targetH) * 0.9, weight: .regular)
                     if let sym = UIImage(systemName: layer.particleSymbol.sfName, withConfiguration: cfg) {
@@ -358,7 +364,9 @@ extension TendiesExporter {
         func rad(_ d: Double) -> String { String(format: "%.5f", d * Double.pi / 180) }
         func num(_ v: Double) -> String { String(format: "%.4g", v) }
         let w = Int(st.w.rounded()), h = Int(st.h.rounded())
-        let rgb = UIColor(hex: layer.colorHex).rgbString
+        // Custom images keep their own colors; symbol/dot assets are white
+        // and take the particle color from the cell.
+        let rgb = layer.particleSymbol == .custom ? "1 1 1" : UIColor(hex: layer.colorHex).rgbString
         let cellScale = max(0.02, layer.particleSize / 96.0)
         let alphaSpeed = -1.0 / max(0.5, layer.particleLifetime)
         return "<CAEmitterLayer id=\"\(lid)\" name=\"\(esc(layer.name))\" bounds=\"0 0 \(w) \(h)\" position=\"\(Int(st.x.rounded())) \(Int((ph - st.y).rounded()))\" zPosition=\"0\" opacity=\"1\" transform.rotation.z=\"\(String(format: "%.5f", rotRad))\" transform.rotation.x=\"0\" transform.rotation.y=\"0\" transform=\"rotate(\(String(format: "%.3f", rotDeg))deg) rotate(0deg, 0, 1, 0) rotate(0deg, 1, 0, 0)\" cornerRadius=\"0\" allowsEdgeAntialiasing=\"1\" allowsGroupOpacity=\"1\" contentsFormat=\"RGBA8\" cornerCurve=\"circular\" emitterPosition=\"\(w / 2) \(h / 2)\" emitterSize=\"\(w) \(h)\" emitterShape=\"rectangle\" emitterMode=\"volume\" renderMode=\"additive\" birthRate=\"1\"><emitterCells><CAEmitterCell id=\"\(lid)cell\" name=\"Cell 1\" color=\"\(rgb)\" contentsScale=\"3\" birthRate=\"\(num(layer.birthRate))\" lifetime=\"\(num(layer.particleLifetime))\" velocity=\"\(num(layer.particleVelocity))\" emissionRange=\"\(rad(layer.emissionSpread))\" emissionLongitude=\"\(rad(layer.emissionDirection))\" emissionLatitude=\"0\" scale=\"\(num(cellScale))\" scaleRange=\"\(num(cellScale * 0.5))\" scaleSpeed=\"0\" alphaRange=\"0.3\" alphaSpeed=\"\(num(alphaSpeed))\" spin=\"0\" spinRange=\"\(rad(30))\" xAcceleration=\"0\" yAcceleration=\"0\" redRange=\"0\" greenRange=\"0\" blueRange=\"0\" redSpeed=\"0\" greenSpeed=\"0\" blueSpeed=\"0\"><contents><CGImage src=\"assets/\(asset)\"/></contents></CAEmitterCell></emitterCells></CAEmitterLayer>"

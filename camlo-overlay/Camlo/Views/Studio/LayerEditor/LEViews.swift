@@ -14,6 +14,7 @@ struct LayerEditorView: View {
     @State private var showLayers = false
     @State private var showInspector = false
     @State private var showExport = false
+    @State private var showParticle = false
     @State private var confirmNew = false
     @State private var confirmSample = false
     @State private var showAddMenu = false
@@ -70,7 +71,7 @@ struct LayerEditorView: View {
                 Button("图片") { showPhotoPicker = true }
                 Button("文字") { store.addText() }
                 Button("形状") { store.addShape() }
-                Button("粒子") { store.addEmitter() }
+                Button("粒子") { openParticle() }
                 Button("取消", role: .cancel) {}
             }
             .photosPicker(isPresented: $showPhotoPicker, selection: $photoItem, matching: .images)
@@ -82,6 +83,12 @@ struct LayerEditorView: View {
                 })
             }
             .sheet(isPresented: $showExport) { LEExportSheet(store: store) }
+            .sheet(isPresented: $showParticle) {
+                LEParticleSheet(store: store, onReplaceImage: { id in
+                    replaceTarget = id
+                    showParticle = false
+                })
+            }
             .onChange(of: photoItem) { item in
                 guard let item else { return }
                 Task {
@@ -138,12 +145,28 @@ struct LayerEditorView: View {
         }
     }
 
+    // Particle button never stacks a second full-screen emitter (that read
+    // as "can only add, cannot cancel"): with no emitter it adds one, with
+    // one it selects it; either way the particle panel opens so the on/off
+    // switch, styles and delete are right there.
+    private func openParticle() {
+        store.previewValue = nil
+        if let e = store.emitterLayer {
+            store.selectedID = e.id
+        } else {
+            store.addEmitter()
+        }
+        showParticle = true
+    }
+
     private var toolbar: some View {
         HStack(spacing: 4) {
             Button { showPhotoPicker = true } label: { toolLabel("photo", "图片") }
             Button { store.addText() } label: { toolLabel("textformat", "文字") }
             Button { store.addShape() } label: { toolLabel("square.on.circle", "形状") }
-            Button { store.addEmitter() } label: { toolLabel("sparkles", "粒子") }
+            Button { openParticle() } label: {
+                toolLabel("sparkles", store.emitterLayer.map { $0.emitterEnabled && !$0.hidden ? "粒子·开" : "粒子·关" } ?? "粒子")
+            }
             Button { showLayers = true } label: { toolLabel("square.3.layers.3d", "图层") }
             Button { store.previewValue = nil; showInspector = true } label: { toolLabel("slider.horizontal.3", "属性") }
                 .disabled(store.selectedID == nil)
@@ -250,6 +273,52 @@ struct LELayerView: View {
     @State private var resizeStart: LELayerState?
 
     var body: some View {
+        if current.kind == .emitter {
+            emitterBody
+        } else {
+            layerBody
+        }
+    }
+
+    // A particle layer is a full-screen effect: it must not swallow every
+    // canvas touch (it used to cover all layers below, its delete badge was
+    // clipped at the canvas corner, and nothing underneath could be
+    // selected). Preview is non-interactive; selection/switch/styles/delete
+    // live in the particle panel, layers list and toolbar. The inset badge
+    // stays inside the canvas so it is actually tappable.
+    private var emitterBody: some View {
+        ZStack {
+            if current.emitterEnabled {
+                content
+                    .frame(width: max(4, st.w * scale), height: max(4, st.h * scale))
+                    .clipped()
+                    .opacity(st.opacity)
+                    .allowsHitTesting(false)
+            }
+            if selected {
+                Rectangle()
+                    .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
+                    .frame(width: max(4, st.w * scale), height: max(4, st.h * scale))
+                    .allowsHitTesting(false)
+                if !current.emitterEnabled {
+                    Text("粒子已关")
+                        .font(.caption.bold())
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(Color.black.opacity(0.55), in: Capsule())
+                        .foregroundStyle(.white)
+                        .allowsHitTesting(false)
+                }
+            }
+        }
+        .frame(width: max(4, st.w * scale), height: max(4, st.h * scale))
+        .overlay(alignment: .topTrailing) {
+            if selected { deleteBadge.offset(x: -10, y: 10) }
+        }
+        .rotationEffect(.degrees(st.rotation))
+        .position(x: st.x * scale, y: st.y * scale)
+    }
+
+    private var layerBody: some View {
         // Gestures attach to the layer's own frame BEFORE .position, with an
         // explicit contentShape, so hit-testing is the layer rect only and
         // drag / pinch / rotate no longer swallow each other canvas-wide.
@@ -276,7 +345,7 @@ struct LELayerView: View {
                 if selected { resizeHandle }
             }
             .overlay(alignment: .topTrailing) {
-                if selected { deleteBadge }
+                if selected { deleteBadge.offset(x: 13, y: -13) }
             }
             .rotationEffect(.degrees(st.rotation))
             .position(x: st.x * scale, y: st.y * scale)
@@ -296,7 +365,6 @@ struct LELayerView: View {
                 .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
         }
         .buttonStyle(.plain)
-        .offset(x: 13, y: -13)
         .contentShape(Circle().inset(by: -10))
     }
 
@@ -529,6 +597,140 @@ struct LELayersSheet: View {
     }
 }
 
+
+/// Particle switch + style grid + parameters. Shared by the particle sheet
+/// (opened from the toolbar particle button) and the inspector, where it now
+/// sits at the top instead of buried under state/layer/transition sections.
+struct LEParticleControls: View {
+    @ObservedObject var store: LEStore
+    let index: Int
+    var onReplaceImage: (UUID) -> Void
+
+    private var layer: LELayerItem? {
+        store.project.layers.indices.contains(index) ? store.project.layers[index] : nil
+    }
+    private func binding<T>(_ keyPath: WritableKeyPath<LELayerItem, T>) -> Binding<T> {
+        let fallback = store.project.layers.indices.contains(index)
+            ? store.project.layers[index][keyPath: keyPath]
+            : LELayerItem(name: "", kind: .emitter,
+                          sleep: LELayerState(x: 0, y: 0, w: 0, h: 0, rotation: 0, opacity: 0),
+                          locked: LELayerState(x: 0, y: 0, w: 0, h: 0, rotation: 0, opacity: 0),
+                          unlock: LELayerState(x: 0, y: 0, w: 0, h: 0, rotation: 0, opacity: 0))[keyPath: keyPath]
+        return Binding(get: {
+                            guard store.project.layers.indices.contains(index) else { return fallback }
+                            return store.project.layers[index][keyPath: keyPath]
+                        },
+                       set: {
+                            guard store.project.layers.indices.contains(index) else { return }
+                            store.project.layers[index][keyPath: keyPath] = $0
+                            store.saveNow()
+                        })
+    }
+
+    var body: some View {
+        if let layer {
+            // Turning on also un-hides: hidden is a second off-switch and
+            // having the panel say 开 while hidden kept it invisible would
+            // recreate the original confusion.
+            Toggle("粒子开关", isOn: Binding(
+                get: { layer.emitterEnabled && !layer.hidden },
+                set: { on in
+                    store.project.layers[index].emitterEnabled = on
+                    if on { store.project.layers[index].hidden = false }
+                    store.saveNow()
+                }))
+                .fontWeight(.semibold)
+            if !layer.emitterEnabled {
+                Text("已关：预览不显示，导出也不带粒子。图层保留，随时可再开。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            // Style grid: all five visible at once, tap to switch. The old
+            // menu picker at the form bottom read as "only one style".
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 5), spacing: 8) {
+                ForEach(LEParticleSymbol.allCases) { sym in
+                    Button {
+                        store.project.layers[index].particleSymbol = sym
+                        store.saveNow()
+                    } label: {
+                        VStack(spacing: 4) {
+                            Image(systemName: sym == .sparkle ? "circle.fill" : sym.sfName)
+                                .font(.system(size: 20))
+                            Text(sym.title).font(.caption2)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(layer.particleSymbol == sym
+                                    ? Color.accentColor.opacity(0.18)
+                                    : Color.secondary.opacity(0.08),
+                                    in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(RoundedRectangle(cornerRadius: 10)
+                            .stroke(layer.particleSymbol == sym ? Color.accentColor : Color.clear,
+                                    lineWidth: 1.5))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            if layer.particleSymbol == .custom {
+                Button("选自定义粒子图") { onReplaceImage(layer.id) }
+            }
+            ColorPicker("粒子颜色", selection: Binding(
+                get: { Color(hex: layer.colorHex) },
+                set: { store.project.layers[index].colorHex = $0.hexString; store.saveNow() }))
+            LENumberRow(title: "数量/秒", value: binding(\.birthRate), range: 1...120)
+            LENumberRow(title: "速度", value: binding(\.particleVelocity), range: 0...400)
+            Picker("方向", selection: binding(\.emissionDirection)) {
+                Text("下落").tag(-90.0)
+                Text("上升").tag(90.0)
+                Text("向右").tag(0.0)
+                Text("向左").tag(180.0)
+            }
+            .pickerStyle(.segmented)
+            LENumberRow(title: "扩散角度", value: binding(\.emissionSpread), range: 0...360, unit: "°")
+            LENumberRow(title: "粒子大小", value: binding(\.particleSize), range: 4...80)
+            LENumberRow(title: "生命周期", value: binding(\.particleLifetime), range: 1...12, unit: "s")
+            Text("三态强弱靠各状态透明度：熄屏 0、锁屏开、解锁更亮，在属性里切状态改。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// Dedicated particle panel: switch, styles, parameters and delete in one
+/// obvious place, opened by the toolbar particle button.
+struct LEParticleSheet: View {
+    @ObservedObject var store: LEStore
+    var onReplaceImage: (UUID) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let e = store.emitterLayer,
+                   let i = store.project.layers.firstIndex(where: { $0.id == e.id }) {
+                    Section("粒子") {
+                        LEParticleControls(store: store, index: i, onReplaceImage: onReplaceImage)
+                    }
+                    Section {
+                        Button("删除粒子图层", role: .destructive) {
+                            store.delete(e.id)
+                            dismiss()
+                        }
+                    }
+                } else {
+                    Section {
+                        Button("添加粒子") { store.addEmitter() }
+                    }
+                }
+            }
+            .navigationTitle("粒子")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) { Button("完成") { dismiss() } }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+
 struct LEInspectorSheet: View {
     @ObservedObject var store: LEStore
     var onReplaceImage: (UUID) -> Void
@@ -591,6 +793,12 @@ struct LEInspectorSheet: View {
                 }
             }
 
+            if layer.kind == .emitter {
+                Section("粒子") {
+                    LEParticleControls(store: store, index: i, onReplaceImage: onReplaceImage)
+                }
+            }
+
             Section("\(store.editState.title)状态") {
                 LENumberRow(title: "X", value: stateBinding(\.x, index: i), range: -215...645)
                 LENumberRow(title: "Y", value: stateBinding(\.y, index: i), range: -200...1132)
@@ -649,32 +857,6 @@ struct LEInspectorSheet: View {
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
                     Text("全部属性跟手指滑动走，停哪算哪。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-
-            if layer.kind == .emitter {
-                Section("粒子发射") {
-                    Picker("粒子图", selection: binding(\.particleSymbol, index: i)) {
-                        ForEach(LEParticleSymbol.allCases) { sym in Text(sym.title).tag(sym) }
-                    }
-                    if layer.particleSymbol == .custom {
-                        Button("选自定义粒子图") { onReplaceImage(layer.id) }
-                    }
-                    ColorPicker("粒子颜色", selection: colorBinding(\.colorHex, index: i))
-                    LENumberRow(title: "数量/秒", value: binding(\.birthRate, index: i), range: 1...120)
-                    LENumberRow(title: "速度", value: binding(\.particleVelocity, index: i), range: 0...400)
-                    Picker("方向", selection: binding(\.emissionDirection, index: i)) {
-                        Text("下落").tag(-90.0)
-                        Text("上升").tag(90.0)
-                        Text("向右").tag(0.0)
-                        Text("向左").tag(180.0)
-                    }
-                    .pickerStyle(.segmented)
-                    LENumberRow(title: "扩散角度", value: binding(\.emissionSpread, index: i), range: 0...360, unit: "°")
-                    LENumberRow(title: "粒子大小", value: binding(\.particleSize, index: i), range: 4...80)
-                    LENumberRow(title: "生命周期", value: binding(\.particleLifetime, index: i), range: 1...12, unit: "s")
-                    Text("三态开关靠各状态透明度：熄屏 0、锁屏开、解锁更亮。切状态改透明度即可。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -828,9 +1010,13 @@ struct LEParticlePreview: View {
                         ctx.opacity = 1
                     } else if layer.particleSymbol == .sparkle {
                         ctx.fill(Path(ellipseIn: rect), with: .color(color.opacity(alpha)))
-                    } else {
+                    } else if let sym = Self.symbolImage(layer.particleSymbol, hex: layer.colorHex) {
+                        // Pre-tinted UIImage: drawing a bare SF Symbol image
+                        // in Canvas ignores the particle color and renders
+                        // dark on the dark canvas, so snow/heart/star looked
+                        // like "only one style" (the dot) existed.
                         ctx.opacity = alpha
-                        ctx.draw(Image(systemName: layer.particleSymbol.sfName), in: rect)
+                        ctx.draw(Image(uiImage: sym), in: rect)
                         ctx.opacity = 1
                     }
                 }
@@ -840,4 +1026,15 @@ struct LEParticlePreview: View {
     }
 
     private func frac(_ v: Double) -> Double { v - floor(v) }
+
+    private static var symbolCache: [String: UIImage] = [:]
+    static func symbolImage(_ sym: LEParticleSymbol, hex: String) -> UIImage? {
+        let key = sym.rawValue + hex
+        if let hit = symbolCache[key] { return hit }
+        let cfg = UIImage.SymbolConfiguration(pointSize: 64, weight: .regular)
+        guard let img = UIImage(systemName: sym.sfName, withConfiguration: cfg) else { return nil }
+        let tinted = img.withTintColor(UIColor(hex: hex), renderingMode: .alwaysOriginal)
+        symbolCache[key] = tinted
+        return tinted
+    }
 }
