@@ -1,0 +1,611 @@
+//
+//  LEViews.swift
+//  Camlo · 开幕 — 自由图层编辑器（并入自 von 的图层编辑器，GPL-3.0）
+//
+
+import SwiftUI
+import PhotosUI
+
+struct LayerEditorView: View {
+    @StateObject private var store = LEStore()
+    @State private var photoItem: PhotosPickerItem?
+    @State private var replaceItem: PhotosPickerItem?
+    @State private var replaceTarget: UUID?
+    @State private var showLayers = false
+    @State private var showInspector = false
+    @State private var showExport = false
+    @State private var confirmNew = false
+    @State private var confirmSample = false
+    @State private var showAddMenu = false
+    @State private var showPhotoPicker = false
+    @State private var playing = false
+
+    var body: some View {
+            VStack(spacing: 10) {
+                Picker("状态", selection: $store.editState) {
+                    ForEach(LEEditState.allCases) { s in Text(s.title).tag(s) }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .onChange(of: store.editState) { _ in store.previewValue = nil }
+
+                LECanvasView(store: store, onAddLayer: { showAddMenu = true })
+                    .padding(.horizontal, 16)
+
+                previewBar
+                toolbar
+            }
+            .padding(.vertical, 8)
+            .background(Color(.systemBackground))
+            .navigationTitle("图层编辑器")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Menu {
+                        Button("新建项目") { confirmNew = true }
+                        Button("载入示例") { confirmSample = true }
+                    } label: { Image(systemName: "doc.badge.plus") }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("导出") { showExport = true }
+                        .fontWeight(.semibold)
+                }
+            }
+            .confirmationDialog("新建项目会替换当前项目", isPresented: $confirmNew, titleVisibility: .visible) {
+                Button("新建项目", role: .destructive) { store.newProject() }
+                Button("取消", role: .cancel) {}
+            }
+            .confirmationDialog("载入示例会替换当前项目", isPresented: $confirmSample, titleVisibility: .visible) {
+                Button("载入示例", role: .destructive) { store.loadSample() }
+                Button("取消", role: .cancel) {}
+            }
+            .confirmationDialog("添加图层", isPresented: $showAddMenu, titleVisibility: .visible) {
+                Button("图片") { showPhotoPicker = true }
+                Button("文字") { store.addText() }
+                Button("形状") { store.addShape() }
+                Button("取消", role: .cancel) {}
+            }
+            .photosPicker(isPresented: $showPhotoPicker, selection: $photoItem, matching: .images)
+            .sheet(isPresented: $showLayers) { LELayersSheet(store: store) }
+            .sheet(isPresented: $showInspector) {
+                LEInspectorSheet(store: store, onReplaceImage: { id in
+                    replaceTarget = id
+                    showInspector = false
+                })
+            }
+            .sheet(isPresented: $showExport) { LEExportSheet(store: store) }
+            .onChange(of: photoItem) { item in
+                guard let item else { return }
+                Task {
+                    if let data = try? await item.loadTransferable(type: Data.self) {
+                        await MainActor.run { store.addImage(data: data) }
+                    }
+                }
+            }
+            .onChange(of: replaceItem) { item in
+                guard let item, let target = replaceTarget else { return }
+                Task {
+                    if let data = try? await item.loadTransferable(type: Data.self) {
+                        await MainActor.run { store.replaceImage(layerID: target, data: data) }
+                    }
+                }
+            }
+            .photosPicker(isPresented: Binding(get: { replaceTarget != nil },
+                                               set: { if !$0 { replaceTarget = nil } }),
+                          selection: $replaceItem, matching: .images)
+    }
+
+    private var previewBar: some View {
+        HStack(spacing: 12) {
+            Button {
+                playPreview()
+            } label: {
+                Image(systemName: playing ? "pause.fill" : "play.fill")
+                    .frame(width: 28, height: 28)
+            }
+            Text("熄屏").font(.caption).foregroundStyle(.secondary)
+            Slider(value: Binding(get: { store.previewValue ?? Double(store.editState.rawValue) },
+                                  set: { store.previewValue = $0 }), in: 0...2)
+            Text("解锁").font(.caption).foregroundStyle(.secondary)
+            if store.previewValue != nil {
+                Button("编辑") { store.previewValue = nil }
+                    .font(.caption)
+            }
+        }
+        .padding(.horizontal, 16)
+    }
+
+    private func playPreview() {
+        if playing { playing = false; return }
+        playing = true
+        store.previewValue = 0
+        Task {
+            let steps = 90
+            for i in 1...steps {
+                if !playing { return }
+                try? await Task.sleep(nanoseconds: 28_000_000)
+                await MainActor.run { store.previewValue = Double(i) / Double(steps) * 2 }
+            }
+            await MainActor.run { playing = false }
+        }
+    }
+
+    private var toolbar: some View {
+        HStack(spacing: 4) {
+            Button { showPhotoPicker = true } label: { toolLabel("photo", "图片") }
+            Button { store.addText() } label: { toolLabel("textformat", "文字") }
+            Button { store.addShape() } label: { toolLabel("square.on.circle", "形状") }
+            Button { showLayers = true } label: { toolLabel("square.3.layers.3d", "图层") }
+            Button { store.previewValue = nil; showInspector = true } label: { toolLabel("slider.horizontal.3", "属性") }
+                .disabled(store.selectedID == nil)
+        }
+        .padding(.horizontal, 8)
+    }
+
+    private func toolLabel(_ icon: String, _ title: String) -> some View {
+        VStack(spacing: 3) {
+            Image(systemName: icon).font(.system(size: 20))
+            Text(title).font(.caption2)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 6)
+        .contentShape(Rectangle())
+    }
+}
+
+struct LECanvasView: View {
+    @ObservedObject var store: LEStore
+    var onAddLayer: () -> Void = {}
+
+    var body: some View {
+        GeometryReader { geo in
+            let scale = min(geo.size.width / 430, geo.size.height / 932)
+            let w = 430 * scale
+            let h = 932 * scale
+            ZStack {
+                Color(hex: store.project.bgHex)
+                ForEach(store.project.layers.filter { !$0.foreground }) { layer in
+                    if !layer.hidden { LELayerView(store: store, layer: layer, scale: scale) }
+                }
+                clockOverlay(scale: scale)
+                ForEach(store.project.layers.filter { $0.foreground }) { layer in
+                    if !layer.hidden { LELayerView(store: store, layer: layer, scale: scale) }
+                }
+                if store.project.layers.isEmpty {
+                    Button(action: onAddLayer) {
+                        Label("添加图层", systemImage: "plus")
+                            .font(.headline)
+                            .padding(.horizontal, 28)
+                            .padding(.vertical, 14)
+                            .background(Color.white)
+                            .foregroundStyle(Color.black)
+                            .clipShape(Capsule())
+                    }
+                }
+            }
+            .frame(width: w, height: h)
+            .clipShape(RoundedRectangle(cornerRadius: 28 * scale + 8))
+            .overlay(RoundedRectangle(cornerRadius: 28 * scale + 8)
+                .stroke(Color.primary.opacity(0.12), lineWidth: 1))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .onTapGesture { store.selectedID = nil }
+        }
+    }
+
+    private func clockOverlay(scale: Double) -> some View {
+        let v = store.previewValue ?? Double(store.editState.rawValue)
+        let opacity = v < 0.5 ? v * 2 : (v > 1.5 ? (2 - v) * 2 : 1)
+        return VStack(spacing: 2 * scale) {
+            Text("12月29日 星期二")
+                .font(.system(size: 17 * scale, weight: .medium))
+            Text("9:41")
+                .font(.system(size: 76 * scale, weight: .bold, design: .rounded))
+        }
+        .foregroundStyle(.white)
+        .shadow(color: .black.opacity(0.25), radius: 6, y: 2)
+        .opacity(max(0, min(1, opacity)))
+        .position(x: 215 * scale, y: 150 * scale)
+        .allowsHitTesting(false)
+    }
+}
+
+struct LELayerView: View {
+    @ObservedObject var store: LEStore
+    let layer: LELayerItem
+    let scale: Double
+    @State private var dragStart: LELayerState?
+    @State private var pinchStart: LELayerState?
+    @State private var rotateStart: LELayerState?
+
+    private var current: LELayerItem {
+        store.project.layers.first { $0.id == layer.id } ?? layer
+    }
+    private var st: LELayerState {
+        if let v = store.previewValue { return current.interpolated(v) }
+        return current.state(store.editState)
+    }
+    private var selected: Bool { store.selectedID == layer.id && store.previewValue == nil }
+
+    @State private var resizeStart: LELayerState?
+
+    var body: some View {
+        // Gestures attach to the layer's own frame BEFORE .position, with an
+        // explicit contentShape, so hit-testing is the layer rect only and
+        // drag / pinch / rotate no longer swallow each other canvas-wide.
+        content
+            .frame(width: max(4, st.w * scale), height: max(4, st.h * scale))
+            .clipped()
+            .contentShape(Rectangle())
+            .opacity(st.opacity)
+            .onTapGesture { store.selectedID = layer.id }
+            .gesture(dragGesture)
+            .simultaneousGesture(pinchGesture)
+            .simultaneousGesture(rotateGesture)
+            .overlay {
+                if selected {
+                    Rectangle()
+                        .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
+                        .allowsHitTesting(false)
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if selected { resizeHandle }
+            }
+            .rotationEffect(.degrees(st.rotation))
+            .position(x: st.x * scale, y: st.y * scale)
+    }
+
+    // Single-finger corner handle: drag to resize width/height directly.
+    private var resizeHandle: some View {
+        Circle()
+            .fill(Color.white)
+            .overlay(Circle().stroke(Color.accentColor, lineWidth: 2))
+            .frame(width: 26, height: 26)
+            .overlay {
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(Color.accentColor)
+            }
+            .offset(x: 13, y: 13)
+            .contentShape(Circle().inset(by: -10))
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 1)
+                    .onChanged { value in
+                        store.selectedID = layer.id
+                        if resizeStart == nil { resizeStart = st }
+                        guard let start = resizeStart else { return }
+                        update {
+                            $0.w = max(10, start.w + value.translation.width / scale)
+                            $0.h = max(10, start.h + value.translation.height / scale)
+                        }
+                    }
+                    .onEnded { _ in resizeStart = nil }
+            )
+    }
+
+    @ViewBuilder private var content: some View {
+        switch current.kind {
+        case .image:
+            if let img = store.image(for: current) {
+                Image(uiImage: img).resizable().scaledToFill()
+                    .frame(width: max(4, st.w * scale), height: max(4, st.h * scale))
+                    .clipped()
+            } else {
+                Color.gray.opacity(0.5)
+            }
+        case .text:
+            Text(current.text)
+                .font(.system(size: max(6, current.fontSize * scale), weight: .bold))
+                .foregroundStyle(Color(hex: current.colorHex))
+                .multilineTextAlignment(.center)
+                .lineLimit(nil)
+        case .shape:
+            RoundedRectangle(cornerRadius: current.cornerRadius * scale)
+                .fill(current.gradient
+                      ? AnyShapeStyle(LinearGradient(colors: [Color(hex: current.colorHex),
+                                                              Color(hex: current.color2Hex)],
+                                                     startPoint: .topLeading, endPoint: .bottomTrailing))
+                      : AnyShapeStyle(Color(hex: current.colorHex)))
+        }
+    }
+
+    private func update(_ mutate: (inout LELayerState) -> Void) {
+        guard store.previewValue == nil,
+              let i = store.project.layers.firstIndex(where: { $0.id == layer.id }) else { return }
+        var v = store.project.layers[i].state(store.editState)
+        mutate(&v)
+        store.project.layers[i].setState(store.editState, v)
+    }
+
+    private var dragGesture: some Gesture {
+        DragGesture(minimumDistance: 2)
+            .onChanged { value in
+                store.selectedID = layer.id
+                if dragStart == nil { dragStart = st }
+                guard let start = dragStart else { return }
+                update {
+                    $0.x = start.x + value.translation.width / scale
+                    $0.y = start.y + value.translation.height / scale
+                }
+            }
+            .onEnded { _ in dragStart = nil }
+    }
+
+    private var pinchGesture: some Gesture {
+        MagnificationGesture()
+            .onChanged { value in
+                store.selectedID = layer.id
+                if pinchStart == nil { pinchStart = st }
+                guard let start = pinchStart else { return }
+                let f = max(0.1, min(6, value))
+                update {
+                    $0.w = max(10, start.w * f)
+                    $0.h = max(10, start.h * f)
+                }
+            }
+            .onEnded { _ in pinchStart = nil }
+    }
+
+    private var rotateGesture: some Gesture {
+        RotationGesture()
+            .onChanged { value in
+                store.selectedID = layer.id
+                if rotateStart == nil { rotateStart = st }
+                guard let start = rotateStart else { return }
+                update { $0.rotation = start.rotation + value.degrees }
+            }
+            .onEnded { _ in rotateStart = nil }
+    }
+}
+
+struct LELayersSheet: View {
+    @ObservedObject var store: LEStore
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(Array(store.project.layers.enumerated()).reversed(), id: \.element.id) { _, layer in
+                    HStack(spacing: 12) {
+                        Image(systemName: icon(layer.kind))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24)
+                        Text(layer.name)
+                            .fontWeight(store.selectedID == layer.id ? .semibold : .regular)
+                        Spacer()
+                        if layer.foreground {
+                            Text("时间上层").font(.caption).foregroundStyle(.secondary)
+                        }
+                        Button {
+                            toggleHidden(layer.id)
+                        } label: {
+                            Image(systemName: layer.hidden ? "eye.slash" : "eye")
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture { store.selectedID = layer.id }
+                    .swipeActions(edge: .trailing) {
+                        Button(role: .destructive) { store.delete(layer.id) } label: {
+                            Label("删除", systemImage: "trash")
+                        }
+                        Button { store.duplicate(layer.id) } label: {
+                            Label("复制", systemImage: "plus.square.on.square")
+                        }
+                    }
+                    .swipeActions(edge: .leading) {
+                        Button { store.move(layer.id, by: 1) } label: {
+                            Label("上移", systemImage: "chevron.up")
+                        }
+                        Button { store.move(layer.id, by: -1) } label: {
+                            Label("下移", systemImage: "chevron.down")
+                        }
+                    }
+                }
+                .onMove { from, to in
+                    // List shows top layer first; map back to storage order.
+                    var reversed = Array(store.project.layers.reversed())
+                    reversed.move(fromOffsets: from, toOffset: to)
+                    store.project.layers = Array(reversed.reversed())
+                }
+            }
+            .navigationTitle("图层")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) { EditButton() }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .overlay {
+                if store.project.layers.isEmpty {
+                    Text("还没有图层").foregroundStyle(.secondary)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func icon(_ kind: LELayerKind) -> String {
+        switch kind { case .image: return "photo"; case .text: return "textformat"; case .shape: return "square.on.circle" }
+    }
+    private func toggleHidden(_ id: UUID) {
+        guard let i = store.project.layers.firstIndex(where: { $0.id == id }) else { return }
+        store.project.layers[i].hidden.toggle()
+    }
+}
+
+struct LEInspectorSheet: View {
+    @ObservedObject var store: LEStore
+    var onReplaceImage: (UUID) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let i = store.selectedIndex {
+                    form(index: i)
+                } else {
+                    Text("先选中一个图层").foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("属性")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) { Button("完成") { dismiss() } }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func binding<T>(_ keyPath: WritableKeyPath<LELayerItem, T>, index: Int) -> Binding<T> {
+        Binding(get: { store.project.layers[index][keyPath: keyPath] },
+                set: { store.project.layers[index][keyPath: keyPath] = $0 })
+    }
+    private func stateBinding(_ keyPath: WritableKeyPath<LELayerState, Double>, index: Int) -> Binding<Double> {
+        Binding(get: { store.project.layers[index].state(store.editState)[keyPath: keyPath] },
+                set: {
+                    var v = store.project.layers[index].state(store.editState)
+                    v[keyPath: keyPath] = $0
+                    store.project.layers[index].setState(store.editState, v)
+                })
+    }
+
+    @ViewBuilder private func form(index i: Int) -> some View {
+        let layer = store.project.layers[i]
+        Form {
+            Section("\(store.editState.title)状态") {
+                LENumberRow(title: "X", value: stateBinding(\.x, index: i), range: -215...645)
+                LENumberRow(title: "Y", value: stateBinding(\.y, index: i), range: -200...1132)
+                LENumberRow(title: "宽", value: stateBinding(\.w, index: i), range: 10...860)
+                LENumberRow(title: "高", value: stateBinding(\.h, index: i), range: 10...1864)
+                LENumberRow(title: "旋转", value: stateBinding(\.rotation, index: i), range: -360...360, unit: "°")
+                HStack {
+                    Text("透明度")
+                    Slider(value: stateBinding(\.opacity, index: i), in: 0...1)
+                    Text("\(Int(layer.state(store.editState).opacity * 100))%")
+                        .monospacedDigit().frame(width: 44, alignment: .trailing)
+                }
+                Button("复制当前状态到其他状态") { store.copyCurrentStateToOthers() }
+            }
+
+            Section("图层") {
+                TextField("名称", text: binding(\.name, index: i))
+                Toggle("在时间上层", isOn: binding(\.foreground, index: i))
+                Toggle("隐藏", isOn: binding(\.hidden, index: i))
+                if layer.kind == .image {
+                    Button("替换图片") { onReplaceImage(layer.id) }
+                }
+                if layer.kind == .text {
+                    TextField("文字内容", text: binding(\.text, index: i), axis: .vertical)
+                    LENumberRow(title: "字号", value: binding(\.fontSize, index: i), range: 10...200)
+                    ColorPicker("颜色", selection: colorBinding(\.colorHex, index: i))
+                }
+                if layer.kind == .shape {
+                    Toggle("渐变", isOn: binding(\.gradient, index: i))
+                    ColorPicker(layer.gradient ? "颜色一" : "颜色", selection: colorBinding(\.colorHex, index: i))
+                    if layer.gradient {
+                        ColorPicker("颜色二", selection: colorBinding(\.color2Hex, index: i))
+                    }
+                    LENumberRow(title: "圆角", value: binding(\.cornerRadius, index: i), range: 0...300)
+                }
+            }
+
+            Section {
+                Button("复制图层") { store.duplicate(layer.id) }
+                Button("删除图层", role: .destructive) {
+                    store.delete(layer.id)
+                    dismiss()
+                }
+            }
+        }
+    }
+
+    private func colorBinding(_ keyPath: WritableKeyPath<LELayerItem, String>, index: Int) -> Binding<Color> {
+        Binding(get: { Color(hex: store.project.layers[index][keyPath: keyPath]) },
+                set: { store.project.layers[index][keyPath: keyPath] = $0.hexString })
+    }
+}
+
+struct LENumberRow: View {
+    let title: String
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    var unit = ""
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(title).frame(width: 44, alignment: .leading)
+            Slider(value: $value, in: range)
+            TextField("", value: $value, format: .number.precision(.fractionLength(0)))
+                .keyboardType(.numbersAndPunctuation)
+                .multilineTextAlignment(.trailing)
+                .frame(width: 58)
+            Stepper("", value: $value, in: range, step: 5)
+                .labelsHidden()
+            if !unit.isEmpty { Text(unit).foregroundStyle(.secondary) }
+        }
+    }
+}
+
+struct LEExportSheet: View {
+    @ObservedObject var store: LEStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var fileName = ""
+    @State private var shareItem: LEShareItem?
+    @State private var errorText: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("项目") {
+                    TextField("项目名", text: $store.project.name)
+                    ColorPicker("背景色", selection: Binding(
+                        get: { Color(hex: store.project.bgHex) },
+                        set: { store.project.bgHex = $0.hexString }))
+                }
+                Section("导出文件") {
+                    TextField("文件名", text: $fileName)
+                    Button("导出 tendies") { doExport() }
+                        .fontWeight(.semibold)
+                    if let errorText {
+                        Text(errorText).foregroundStyle(.red).font(.caption)
+                    }
+                }
+            }
+            .navigationTitle("导出")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) { Button("完成") { dismiss() } }
+            }
+            .onAppear { if fileName.isEmpty { fileName = store.project.name } }
+            .sheet(item: $shareItem) { item in
+                LEShareSheet(url: item.url)
+            }
+        }
+        .presentationDetents([.medium])
+    }
+
+    private func doExport() {
+        do {
+            shareItem = LEShareItem(url: try TendiesExporter.export(project: store.project, store: store, fileName: fileName))
+            errorText = nil
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+}
+
+struct LEShareItem: Identifiable {
+    let url: URL
+    var id: String { url.absoluteString }
+}
+
+struct LEShareSheet: UIViewControllerRepresentable {
+    let url: URL
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+    func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
+}

@@ -81,3 +81,51 @@ workflows:
     artifacts:
       - layer-editor/le2.ipa
       - /tmp/xcodebuild_logs/*.log
+  camlo-unsigned:
+    name: Camlo unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+    scripts:
+      - name: Clone Camlo upstream and apply layer editor overlay
+        script: |
+          set -euo pipefail
+          git clone --filter=blob:none https://github.com/Kianuni/Camlo.git camlo-src
+          cd camlo-src
+          git checkout 48fc792b34843c710e98ef46f60695162ccbbca6
+          cp -R ../camlo-overlay/Camlo ../camlo-overlay/Camlo.xcodeproj .
+          grep -n "MARKETING_VERSION\|CURRENT_PROJECT_VERSION" Camlo.xcodeproj/project.pbxproj
+          ls Camlo/Views/Studio/LayerEditor/
+      - name: Build unsigned Release
+        script: |
+          set -euo pipefail
+          cd camlo-src
+          xcodebuild \
+            -project Camlo.xcodeproj \
+            -scheme Camlo \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ASSETCATALOG_COMPILER_OPTIMIZATION=space \
+            build
+      - name: Package unsigned IPA
+        script: |
+          set -euo pipefail
+          cd camlo-src
+          rm -rf build_ipa && mkdir -p build_ipa/Payload
+          cp -R build/Build/Products/Release-iphoneos/Camlo.app build_ipa/Payload/Camlo.app
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" build_ipa/Payload/Camlo.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" build_ipa/Payload/Camlo.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" build_ipa/Payload/Camlo.app/Info.plist
+          rm -rf build_ipa/Payload/Camlo.app/_CodeSignature build_ipa/Payload/Camlo.app/embedded.mobileprovision
+          codesign --force --sign - --entitlements Camlo/Camlo.entitlements --generate-entitlement-der --timestamp=none build_ipa/Payload/Camlo.app || codesign --force --deep --sign - build_ipa/Payload/Camlo.app
+          (cd build_ipa && zip -qry ../../cam2.ipa Payload)
+          ls -lh ../cam2.ipa
+    artifacts:
+      - cam2.ipa
+      - /tmp/xcodebuild_logs/*.log
