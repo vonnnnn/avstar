@@ -13,7 +13,26 @@ enum LEEditState: Int, CaseIterable, Identifiable {
     var camlName: String { ["Sleep", "Locked", "Unlock"][rawValue] }
 }
 
-enum LELayerKind: String, Codable { case image, text, shape }
+enum LELayerKind: String, Codable { case image, text, shape, emitter }
+
+// Transition between Sleep/Locked/Unlock states.
+// follow: zero springs, PosterBoard scrubs with swipe progress (true finger-following).
+// fade: CASpringAnimation on opacity only (CAPlayground tendies path allows
+//       opacity/cornerRadius/zPosition); geometry still scrubs with the finger.
+// spring: CASpringAnimation also on position/bounds/rotation; this is a
+//       triggered bounce, NOT finger-following, and is unverified on PosterBoard.
+enum LETransition: String, Codable, CaseIterable, Identifiable {
+    case follow, fade, spring
+    var id: String { rawValue }
+    var title: String { ["跟手", "淡入淡出", "弹簧回弹"][["follow","fade","spring"].firstIndex(of: rawValue)!] }
+}
+
+enum LEParticleSymbol: String, Codable, CaseIterable, Identifiable {
+    case sparkle, snow, heart, star, custom
+    var id: String { rawValue }
+    var title: String { ["光点", "雪花", "爱心", "星星", "自定义图"][["sparkle","snow","heart","star","custom"].firstIndex(of: rawValue)!] }
+    var sfName: String { ["sparkle", "snowflake", "heart.fill", "star.fill", "photo"][["sparkle","snow","heart","star","custom"].firstIndex(of: rawValue)!] }
+}
 
 struct LELayerState: Codable, Equatable {
     var x: Double; var y: Double; var w: Double; var h: Double
@@ -39,6 +58,16 @@ struct LELayerItem: Identifiable, Codable, Equatable {
     var color2Hex = "#7C3AED"
     var gradient = true
     var cornerRadius: Double = 24
+    var transition: LETransition = .follow
+    var springStiffness: Double = 300
+    // Emitter (particle) settings
+    var particleSymbol: LEParticleSymbol = .sparkle
+    var birthRate: Double = 20
+    var particleVelocity: Double = 60
+    var emissionDirection: Double = -90 // CA degrees: 90 up, -90 down (geometryFlipped=0)
+    var emissionSpread: Double = 60
+    var particleSize: Double = 18
+    var particleLifetime: Double = 4
     var sleep: LELayerState
     var locked: LELayerState
     var unlock: LELayerState
@@ -50,8 +79,23 @@ struct LELayerItem: Identifiable, Codable, Equatable {
         switch s { case .sleep: sleep = v; case .locked: locked = v; case .unlock: unlock = v }
     }
     func interpolated(_ v: Double) -> LELayerState {
-        if v <= 1 { return .lerp(sleep, locked, max(0, v)) }
-        return .lerp(locked, unlock, min(1, v - 1))
+        let a: LELayerState, b: LELayerState, raw: Double
+        if v <= 1 { a = sleep; b = locked; raw = max(0, v) }
+        else { a = locked; b = unlock; raw = min(1, v - 1) }
+        switch transition {
+        case .follow:
+            return .lerp(a, b, raw)
+        case .fade:
+            var out = LELayerState.lerp(a, b, raw)
+            let t = raw * raw * (3 - 2 * raw) // smoothstep opacity only
+            out.opacity = a.opacity + (b.opacity - a.opacity) * t
+            return out
+        case .spring:
+            // Back-out overshoot preview of a triggered bounce (not scrubbed).
+            let c = 1.2 + springStiffness / 300
+            let t = 1 + (c + 1) * pow(raw - 1, 3) + c * pow(raw - 1, 2)
+            return .lerp(a, b, t)
+        }
     }
 }
 
@@ -250,6 +294,20 @@ final class LEStore: ObservableObject {
         selectedID = layer.id
     }
 
+    func addEmitter() {
+        previewValue = nil
+        // Sleep off, locked on, unlock stronger: opacity carries the state.
+        var sleep = LELayerState(x: 215, y: 466, w: 430, h: 932, rotation: 0, opacity: 0)
+        sleep.opacity = 0
+        let locked = LELayerState(x: 215, y: 466, w: 430, h: 932, rotation: 0, opacity: 0.85)
+        let unlock = LELayerState(x: 215, y: 466, w: 430, h: 932, rotation: 0, opacity: 1)
+        var layer = LELayerItem(name: "粒子", kind: .emitter,
+                              sleep: sleep, locked: locked, unlock: unlock)
+        layer.colorHex = "#FFFFFF"
+        project.layers.append(layer)
+        selectedID = layer.id
+    }
+
     func duplicate(_ id: UUID) {
         guard let i = project.layers.firstIndex(where: { $0.id == id }) else { return }
         var copy = project.layers[i]
@@ -289,5 +347,43 @@ final class LEStore: ObservableObject {
         for s in LEEditState.allCases where s != editState {
             project.layers[i].setState(s, v)
         }
+    }
+}
+
+
+extension LELayerItem {
+    enum CodingKeys: String, CodingKey {
+        case id, name, kind, hidden, foreground, imageFile, text, fontSize
+        case colorHex, color2Hex, gradient, cornerRadius, transition, springStiffness
+        case particleSymbol, birthRate, particleVelocity, emissionDirection
+        case emissionSpread, particleSize, particleLifetime
+        case sleep, locked, unlock
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "图层"
+        kind = try c.decodeIfPresent(LELayerKind.self, forKey: .kind) ?? .shape
+        hidden = try c.decodeIfPresent(Bool.self, forKey: .hidden) ?? false
+        foreground = try c.decodeIfPresent(Bool.self, forKey: .foreground) ?? false
+        imageFile = try c.decodeIfPresent(String.self, forKey: .imageFile)
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? "文字"
+        fontSize = try c.decodeIfPresent(Double.self, forKey: .fontSize) ?? 56
+        colorHex = try c.decodeIfPresent(String.self, forKey: .colorHex) ?? "#FFFFFF"
+        color2Hex = try c.decodeIfPresent(String.self, forKey: .color2Hex) ?? "#7C3AED"
+        gradient = try c.decodeIfPresent(Bool.self, forKey: .gradient) ?? true
+        cornerRadius = try c.decodeIfPresent(Double.self, forKey: .cornerRadius) ?? 24
+        transition = try c.decodeIfPresent(LETransition.self, forKey: .transition) ?? .follow
+        springStiffness = try c.decodeIfPresent(Double.self, forKey: .springStiffness) ?? 300
+        particleSymbol = try c.decodeIfPresent(LEParticleSymbol.self, forKey: .particleSymbol) ?? .sparkle
+        birthRate = try c.decodeIfPresent(Double.self, forKey: .birthRate) ?? 20
+        particleVelocity = try c.decodeIfPresent(Double.self, forKey: .particleVelocity) ?? 60
+        emissionDirection = try c.decodeIfPresent(Double.self, forKey: .emissionDirection) ?? -90
+        emissionSpread = try c.decodeIfPresent(Double.self, forKey: .emissionSpread) ?? 60
+        particleSize = try c.decodeIfPresent(Double.self, forKey: .particleSize) ?? 18
+        particleLifetime = try c.decodeIfPresent(Double.self, forKey: .particleLifetime) ?? 4
+        sleep = try c.decode(LELayerState.self, forKey: .sleep)
+        locked = try c.decode(LELayerState.self, forKey: .locked)
+        unlock = try c.decode(LELayerState.self, forKey: .unlock)
     }
 }

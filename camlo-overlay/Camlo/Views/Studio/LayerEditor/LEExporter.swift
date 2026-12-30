@@ -135,7 +135,11 @@ enum TendiesExporter {
             let st = layer.locked
             let rotDeg = -st.rotation
             let rotRad = rotDeg * Double.pi / 180
-            body += "<CALayer id=\"\(lid)\" name=\"\(esc(layer.name))\" bounds=\"0 0 \(Int(st.w.rounded())) \(Int(st.h.rounded()))\" position=\"\(Int(st.x.rounded())) \(Int((ph - st.y).rounded()))\" zPosition=\"0\" opacity=\"1\" transform.rotation.z=\"\(String(format: "%.5f", rotRad))\" transform.rotation.x=\"0\" transform.rotation.y=\"0\" transform=\"rotate(\(String(format: "%.3f", rotDeg))deg) rotate(0deg, 0, 1, 0) rotate(0deg, 1, 0, 0)\" cornerRadius=\"0\" allowsEdgeAntialiasing=\"1\" allowsGroupOpacity=\"1\" contentsFormat=\"RGBA8\" cornerCurve=\"circular\"><contents><CGImage src=\"assets/\(asset)\"/></contents></CALayer>"
+            if layer.kind == .emitter {
+                body += emitterCAML(layer: layer, lid: lid, asset: asset, st: st, rotDeg: rotDeg, rotRad: rotRad)
+            } else {
+                body += "<CALayer id=\"\(lid)\" name=\"\(esc(layer.name))\" bounds=\"0 0 \(Int(st.w.rounded())) \(Int(st.h.rounded()))\" position=\"\(Int(st.x.rounded())) \(Int((ph - st.y).rounded()))\" zPosition=\"0\" opacity=\"1\" transform.rotation.z=\"\(String(format: "%.5f", rotRad))\" transform.rotation.x=\"0\" transform.rotation.y=\"0\" transform=\"rotate(\(String(format: "%.3f", rotDeg))deg) rotate(0deg, 0, 1, 0) rotate(0deg, 1, 0, 0)\" cornerRadius=\"0\" allowsEdgeAntialiasing=\"1\" allowsGroupOpacity=\"1\" contentsFormat=\"RGBA8\" cornerCurve=\"circular\"><contents><CGImage src=\"assets/\(asset)\"/></contents></CALayer>"
+            }
             spec.append((lid, layer))
         }
 
@@ -160,9 +164,24 @@ enum TendiesExporter {
             states += "</elements></LKState>"
         }
         states += "</states><stateTransitions>"
+        // follow: no animation elements, PosterBoard scrubs with the finger.
+        // fade: CASpringAnimation on opacity only (CAPlayground tendies path
+        //       restricts springs to opacity/cornerRadius/zPosition).
+        // spring: springs also on geometry = triggered bounce, not scrubbed.
         for (from, to) in [("*", "Unlock"), ("Unlock", "*"), ("*", "Locked"),
                            ("Locked", "*"), ("*", "Sleep"), ("Sleep", "*")] {
-            states += "<LKStateTransition fromState=\"\(from)\" toState=\"\(to)\"><elements/></LKStateTransition>"
+            var els = ""
+            for (lid, layer) in spec where layer.transition != .follow {
+                let keyPaths = layer.transition == .fade
+                    ? ["opacity"]
+                    : ["position.x", "position.y", "bounds.size.width",
+                       "bounds.size.height", "transform.rotation.z", "opacity"]
+                let stiffness = layer.transition == .fade ? 300.0 : layer.springStiffness
+                for kp in keyPaths {
+                    els += "<LKStateTransitionElement targetId=\"\(lid)\" key=\"\(kp)\"><animation type=\"CASpringAnimation\" damping=\"50\" mass=\"2\" stiffness=\"\(Int(stiffness))\" velocity=\"0\" duration=\"0.8\" fillMode=\"backwards\" keyPath=\"\(kp)\" mica_autorecalculatesDuration=\"1\"/></LKStateTransitionElement>"
+                }
+            }
+            states += "<LKStateTransition fromState=\"\(from)\" toState=\"\(to)\"><elements>\(els)</elements></LKStateTransition>"
         }
         states += "</stateTransitions>"
 
@@ -186,8 +205,9 @@ enum TendiesExporter {
     }
 
     static func renderAsset(layer: LELayerItem, store: LEStore) throws -> Data {
-        let maxW = max(layer.sleep.w, layer.locked.w, layer.unlock.w)
-        let maxH = max(layer.sleep.h, layer.locked.h, layer.unlock.h)
+        let isEmitter = layer.kind == .emitter
+        let maxW = isEmitter ? 32.0 : max(layer.sleep.w, layer.locked.w, layer.unlock.w)
+        let maxH = isEmitter ? 32.0 : max(layer.sleep.h, layer.locked.h, layer.unlock.h)
         let scale = 3.0
         let targetW = max(2.0, min(1800.0, maxW * scale))
         let targetH = max(2.0, min(2796.0, maxH * scale))
@@ -223,6 +243,22 @@ enum TendiesExporter {
                 let drawRect = CGRect(x: 0, y: (rect.height - bounds.height) / 2,
                                       width: rect.width, height: bounds.height)
                 text.draw(in: drawRect, withAttributes: attrs)
+            case .emitter:
+                if layer.particleSymbol == .custom, let src = store.image(for: layer) {
+                    src.draw(in: rect)
+                } else {
+                    let cfg = UIImage.SymbolConfiguration(pointSize: min(targetW, targetH) * 0.9, weight: .regular)
+                    if let sym = UIImage(systemName: layer.particleSymbol.sfName, withConfiguration: cfg) {
+                        let tinted = sym.withTintColor(.white, renderingMode: .alwaysOriginal)
+                        let sz = tinted.size
+                        let r = CGRect(x: (rect.width - sz.width) / 2, y: (rect.height - sz.height) / 2,
+                                       width: sz.width, height: sz.height)
+                        tinted.draw(in: r)
+                    } else {
+                        UIColor.white.setFill()
+                        UIBezierPath(ovalIn: rect.insetBy(dx: rect.width * 0.2, dy: rect.height * 0.2)).fill()
+                    }
+                }
             case .shape:
                 let radius = CGFloat(layer.cornerRadius * targetW / max(1, maxW))
                 let path = UIBezierPath(roundedRect: rect, cornerRadius: radius)
@@ -308,5 +344,23 @@ enum ZipWriter {
             }
         }
         return crc ^ 0xFFFF_FFFF
+    }
+}
+
+
+extension TendiesExporter {
+    // CAEmitterLayer serialization follows CAPlayground serializeLayer.ts:
+    // emitterPosition/emitterSize/emitterShape/emitterMode/renderMode/birthRate
+    // attributes plus <emitterCells><CAEmitterCell ...><contents><CGImage/></contents>.
+    // Angles are radians in CAML. PosterBoard support is NOT device-verified.
+    static func emitterCAML(layer: LELayerItem, lid: String, asset: String,
+                            st: LELayerState, rotDeg: Double, rotRad: Double) -> String {
+        func rad(_ d: Double) -> String { String(format: "%.5f", d * Double.pi / 180) }
+        func num(_ v: Double) -> String { String(format: "%.4g", v) }
+        let w = Int(st.w.rounded()), h = Int(st.h.rounded())
+        let rgb = UIColor(hex: layer.colorHex).rgbString
+        let cellScale = max(0.02, layer.particleSize / 96.0)
+        let alphaSpeed = -1.0 / max(0.5, layer.particleLifetime)
+        return "<CAEmitterLayer id=\"\(lid)\" name=\"\(esc(layer.name))\" bounds=\"0 0 \(w) \(h)\" position=\"\(Int(st.x.rounded())) \(Int((ph - st.y).rounded()))\" zPosition=\"0\" opacity=\"1\" transform.rotation.z=\"\(String(format: "%.5f", rotRad))\" transform.rotation.x=\"0\" transform.rotation.y=\"0\" transform=\"rotate(\(String(format: "%.3f", rotDeg))deg) rotate(0deg, 0, 1, 0) rotate(0deg, 1, 0, 0)\" cornerRadius=\"0\" allowsEdgeAntialiasing=\"1\" allowsGroupOpacity=\"1\" contentsFormat=\"RGBA8\" cornerCurve=\"circular\" emitterPosition=\"\(w / 2) \(h / 2)\" emitterSize=\"\(w) \(h)\" emitterShape=\"rectangle\" emitterMode=\"volume\" renderMode=\"additive\" birthRate=\"1\"><emitterCells><CAEmitterCell id=\"\(lid)cell\" name=\"Cell 1\" color=\"\(rgb)\" contentsScale=\"3\" birthRate=\"\(num(layer.birthRate))\" lifetime=\"\(num(layer.particleLifetime))\" velocity=\"\(num(layer.particleVelocity))\" emissionRange=\"\(rad(layer.emissionSpread))\" emissionLongitude=\"\(rad(layer.emissionDirection))\" emissionLatitude=\"0\" scale=\"\(num(cellScale))\" scaleRange=\"\(num(cellScale * 0.5))\" scaleSpeed=\"0\" alphaRange=\"0.3\" alphaSpeed=\"\(num(alphaSpeed))\" spin=\"0\" spinRange=\"\(rad(30))\" xAcceleration=\"0\" yAcceleration=\"0\" redRange=\"0\" greenRange=\"0\" blueRange=\"0\" redSpeed=\"0\" greenSpeed=\"0\" blueSpeed=\"0\"><contents><CGImage src=\"assets/\(asset)\"/></contents></CAEmitterCell></emitterCells></CAEmitterLayer>"
     }
 }

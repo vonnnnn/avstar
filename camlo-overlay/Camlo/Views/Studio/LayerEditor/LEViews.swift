@@ -63,6 +63,7 @@ struct LayerEditorView: View {
                 Button("图片") { showPhotoPicker = true }
                 Button("文字") { store.addText() }
                 Button("形状") { store.addShape() }
+                Button("粒子") { store.addEmitter() }
                 Button("取消", role: .cancel) {}
             }
             .photosPicker(isPresented: $showPhotoPicker, selection: $photoItem, matching: .images)
@@ -135,6 +136,7 @@ struct LayerEditorView: View {
             Button { showPhotoPicker = true } label: { toolLabel("photo", "图片") }
             Button { store.addText() } label: { toolLabel("textformat", "文字") }
             Button { store.addShape() } label: { toolLabel("square.on.circle", "形状") }
+            Button { store.addEmitter() } label: { toolLabel("sparkles", "粒子") }
             Button { showLayers = true } label: { toolLabel("square.3.layers.3d", "图层") }
             Button { store.previewValue = nil; showInspector = true } label: { toolLabel("slider.horizontal.3", "属性") }
                 .disabled(store.selectedID == nil)
@@ -312,6 +314,9 @@ struct LELayerView: View {
                 .foregroundStyle(Color(hex: current.colorHex))
                 .multilineTextAlignment(.center)
                 .lineLimit(nil)
+        case .emitter:
+            LEParticlePreview(layer: current, store: store, scale: scale,
+                              w: max(4, st.w * scale), h: max(4, st.h * scale))
         case .shape:
             RoundedRectangle(cornerRadius: current.cornerRadius * scale)
                 .fill(current.gradient
@@ -457,7 +462,7 @@ struct LELayersSheet: View {
     }
 
     private func icon(_ kind: LELayerKind) -> String {
-        switch kind { case .image: return "photo"; case .text: return "textformat"; case .shape: return "square.on.circle" }
+        switch kind { case .image: return "photo"; case .text: return "textformat"; case .shape: return "square.on.circle"; case .emitter: return "sparkles" }
     }
     private func toggleHidden(_ id: UUID) {
         guard let i = store.project.layers.firstIndex(where: { $0.id == id }) else { return }
@@ -548,6 +553,50 @@ struct LEInspectorSheet: View {
                 }
             }
 
+            Section("转场切换") {
+                Picker("模式", selection: binding(\.transition, index: i)) {
+                    ForEach(LETransition.allCases) { t in Text(t.title).tag(t) }
+                }
+                .pickerStyle(.segmented)
+                if layer.transition == .spring {
+                    LENumberRow(title: "弹簧强度", value: binding(\.springStiffness, index: i), range: 50...800)
+                    Text("弹簧回弹是触发式动画：位置/大小/旋转不再跟手指走，解锁时自己弹过去。导出后真机效果未验证。")
+                        .font(.caption).foregroundStyle(.orange)
+                } else if layer.transition == .fade {
+                    Text("位置/大小/旋转仍跟手，只有透明度带弹簧淡入淡出。")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text("全部属性跟手指滑动走，停哪算哪。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+
+            if layer.kind == .emitter {
+                Section("粒子发射") {
+                    Picker("粒子图", selection: binding(\.particleSymbol, index: i)) {
+                        ForEach(LEParticleSymbol.allCases) { sym in Text(sym.title).tag(sym) }
+                    }
+                    if layer.particleSymbol == .custom {
+                        Button("选自定义粒子图") { onReplaceImage(layer.id) }
+                    }
+                    ColorPicker("粒子颜色", selection: colorBinding(\.colorHex, index: i))
+                    LENumberRow(title: "数量/秒", value: binding(\.birthRate, index: i), range: 1...120)
+                    LENumberRow(title: "速度", value: binding(\.particleVelocity, index: i), range: 0...400)
+                    Picker("方向", selection: binding(\.emissionDirection, index: i)) {
+                        Text("下落").tag(-90.0)
+                        Text("上升").tag(90.0)
+                        Text("向右").tag(0.0)
+                        Text("向左").tag(180.0)
+                    }
+                    .pickerStyle(.segmented)
+                    LENumberRow(title: "扩散角度", value: binding(\.emissionSpread, index: i), range: 0...360, unit: "°")
+                    LENumberRow(title: "粒子大小", value: binding(\.particleSize, index: i), range: 4...80)
+                    LENumberRow(title: "生命周期", value: binding(\.particleLifetime, index: i), range: 1...12, unit: "s")
+                    Text("三态开关靠各状态透明度：熄屏 0、锁屏开、解锁更亮。切状态改透明度即可。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+
             Section {
                 Button("复制图层") { store.duplicate(layer.id) }
                 Button("删除图层", role: .destructive) {
@@ -603,6 +652,10 @@ struct LEExportSheet: View {
                 }
                 Section("导出文件") {
                     TextField("文件名", text: $fileName)
+                    if store.project.layers.contains(where: { $0.transition == .spring && !$0.hidden }) {
+                        Text("有图层用了弹簧回弹：导出会给位置/大小/旋转加弹簧，触发式不跟手，真机效果未验证。")
+                            .font(.caption).foregroundStyle(.orange)
+                    }
                     Button("导出 tendies") { doExport() }
                         .fontWeight(.semibold)
                     if let errorText {
@@ -644,4 +697,63 @@ struct LEShareSheet: UIViewControllerRepresentable {
         UIActivityViewController(activityItems: [url], applicationActivities: nil)
     }
     func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
+}
+
+
+/// Live particle preview approximating CAEmitterLayer: deterministic
+/// pseudo-random spawns across the layer rect, moving along the emission
+/// direction, fading out over the lifetime.
+struct LEParticlePreview: View {
+    let layer: LELayerItem
+    @ObservedObject var store: LEStore
+    let scale: Double
+    let w: Double
+    let h: Double
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+            Canvas { ctx, size in
+                let t = timeline.date.timeIntervalSinceReferenceDate
+                let life = max(0.5, layer.particleLifetime)
+                let count = min(280, max(1, Int(layer.birthRate * life)))
+                // CA emissionLongitude is y-up; canvas is y-down, so negate.
+                let baseAngle = -layer.emissionDirection * Double.pi / 180
+                let spread = layer.emissionSpread * Double.pi / 180
+                let speed = layer.particleVelocity * scale
+                let pSize = max(2, layer.particleSize * scale)
+                let color = Color(hex: layer.colorHex)
+                for i in 0..<count {
+                    let r1 = frac(sin(Double(i) * 127.1) * 43758.5453)
+                    let r2 = frac(sin(Double(i) * 311.7) * 12543.1234)
+                    let r3 = frac(sin(Double(i) * 74.7) * 9876.5432)
+                    let age = (t + r1 * life).truncatingRemainder(dividingBy: life)
+                    let fracLife = age / life
+                    let angle = baseAngle + (r3 - 0.5) * spread
+                    var x = r1 * size.width + cos(angle) * speed * age
+                    var y = r2 * size.height + sin(angle) * speed * age
+                    x = x.truncatingRemainder(dividingBy: max(1, size.width))
+                    if x < 0 { x += size.width }
+                    y = y.truncatingRemainder(dividingBy: max(1, size.height))
+                    if y < 0 { y += size.height }
+                    let alpha = (1 - fracLife) * min(1, fracLife * 6)
+                    let s = pSize * (0.6 + 0.7 * r2)
+                    let rect = CGRect(x: x - s / 2, y: y - s / 2, width: s, height: s)
+                    if layer.particleSymbol == .custom, let img = store.image(for: layer) {
+                        ctx.opacity = alpha
+                        ctx.draw(Image(uiImage: img), in: rect)
+                        ctx.opacity = 1
+                    } else if layer.particleSymbol == .sparkle {
+                        ctx.fill(Path(ellipseIn: rect), with: .color(color.opacity(alpha)))
+                    } else {
+                        ctx.opacity = alpha
+                        ctx.draw(Image(systemName: layer.particleSymbol.sfName), in: rect)
+                        ctx.opacity = 1
+                    }
+                }
+            }
+        }
+        .frame(width: w, height: h)
+    }
+
+    private func frac(_ v: Double) -> Double { v - floor(v) }
 }

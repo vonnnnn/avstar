@@ -124,8 +124,8 @@ workflows:
           /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" build_ipa/Payload/Camlo.app/Info.plist
           rm -rf build_ipa/Payload/Camlo.app/_CodeSignature build_ipa/Payload/Camlo.app/embedded.mobileprovision
           codesign --force --sign - --entitlements Camlo/Camlo.entitlements --generate-entitlement-der --timestamp=none build_ipa/Payload/Camlo.app || codesign --force --deep --sign - build_ipa/Payload/Camlo.app
-          (cd build_ipa && zip -qry ../../cam3.ipa Payload)
-          ls -lh ../cam3.ipa
+          (cd build_ipa && zip -qry ../../cam4.ipa Payload)
+          ls -lh ../cam4.ipa
     artifacts:
-      - cam3.ipa
+      - cam4.ipa
       - /tmp/xcodebuild_logs/*.log
