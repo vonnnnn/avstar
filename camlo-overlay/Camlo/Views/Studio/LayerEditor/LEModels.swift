@@ -32,6 +32,44 @@ enum LEParticleSymbol: String, Codable, CaseIterable, Identifiable {
     var id: String { rawValue }
     var title: String { ["光点", "雪花", "爱心", "星星", "自定义图"][["sparkle","snow","heart","star","custom"].firstIndex(of: rawValue)!] }
     var sfName: String { ["sparkle", "snowflake", "heart.fill", "star.fill", "photo"][["sparkle","snow","heart","star","custom"].firstIndex(of: rawValue)!] }
+    // Light defaults: particles sit on a dark canvas, a black default
+    // reads as "no color" (von's cam5 screenshot: black snowflakes).
+    var defaultColorHex: String {
+        switch self {
+        case .sparkle: return "#FFF3D6" // warm white dot
+        case .snow: return "#FFFFFF"    // snow white
+        case .heart: return "#FF5A76"
+        case .star: return "#FFD166"
+        case .custom: return "#FFFFFF"
+        }
+    }
+    static var allDefaultColorHexes: Set<String> { Set(allCases.map(\.defaultColorHex)) }
+}
+
+/// Bakes a particle glyph into a bitmap with the color in its pixels.
+/// UIImage.withTintColor only attaches a tint attribute; SwiftUI Canvas
+/// drawing a template SF Symbol ignores it and renders black, which is
+/// why cam5 snowflakes were black despite a white colorHex. Filling the
+/// drawn glyph with .sourceIn writes the color into the alpha shape, so
+/// preview and export both carry real colored pixels.
+enum LEParticleGlyph {
+    static func baked(symbol: LEParticleSymbol, color: UIColor, pointSize: CGFloat) -> UIImage? {
+        let cfg = UIImage.SymbolConfiguration(pointSize: pointSize, weight: .regular)
+        guard let sym = UIImage(systemName: symbol.sfName, withConfiguration: cfg) else { return nil }
+        let size = sym.size
+        guard size.width > 0, size.height > 0 else { return nil }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = max(1, sym.scale)
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        let img = renderer.image { ctx in
+            let rect = CGRect(origin: .zero, size: size)
+            sym.draw(in: rect)
+            color.setFill()
+            ctx.fill(rect, blendMode: .sourceIn)
+        }
+        return img.withRenderingMode(.alwaysOriginal)
+    }
 }
 
 struct LELayerState: Codable, Equatable {
@@ -69,6 +107,13 @@ struct LELayerItem: Identifiable, Codable, Equatable {
     var emissionSpread: Double = 60
     var particleSize: Double = 18
     var particleLifetime: Double = 4
+    // Legacy projects can carry #000000 here (old hexString wrote black
+    // when getRed failed on a non-sRGB picker color). Black particles on
+    // the dark canvas are invisible, so treat pure black as unset and
+    // fall back to the style's light default everywhere it is read.
+    var effectiveParticleColorHex: String {
+        colorHex.uppercased() == "#000000" ? particleSymbol.defaultColorHex : colorHex
+    }
     var sleep: LELayerState
     var locked: LELayerState
     var unlock: LELayerState
@@ -118,9 +163,18 @@ extension Color {
         self.init(red: r, green: g, blue: b)
     }
     var hexString: String {
-        let ui = UIColor(self)
+        // ColorPicker colors can live in Display P3; getRed then fails
+        // and leaves r=g=b=0, silently saving #000000. Convert through
+        // sRGB first so the picked color is the stored color.
+        let cg = UIColor(self).cgColor
+        if let space = CGColorSpace(name: CGColorSpace.sRGB),
+           let srgb = cg.converted(to: space, intent: .defaultIntent, options: nil),
+           let c = srgb.components, c.count >= 3 {
+            func byte(_ v: CGFloat) -> Int { Int(max(0, min(1, v)) * 255) }
+            return String(format: "#%02X%02X%02X", byte(c[0]), byte(c[1]), byte(c[2]))
+        }
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        ui.getRed(&r, green: &g, blue: &b, alpha: &a)
+        UIColor(self).getRed(&r, green: &g, blue: &b, alpha: &a)
         return String(format: "#%02X%02X%02X", Int(r * 255), Int(g * 255), Int(b * 255))
     }
 }
@@ -304,7 +358,7 @@ final class LEStore: ObservableObject {
         let unlock = LELayerState(x: 215, y: 466, w: 430, h: 932, rotation: 0, opacity: 1)
         var layer = LELayerItem(name: "粒子", kind: .emitter,
                               sleep: sleep, locked: locked, unlock: unlock)
-        layer.colorHex = "#FFFFFF"
+        layer.colorHex = layer.particleSymbol.defaultColorHex
         project.layers.append(layer)
         selectedID = layer.id
     }

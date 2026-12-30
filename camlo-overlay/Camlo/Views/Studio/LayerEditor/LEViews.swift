@@ -292,7 +292,11 @@ struct LELayerView: View {
                 content
                     .frame(width: max(4, st.w * scale), height: max(4, st.h * scale))
                     .clipped()
-                    .opacity(st.opacity)
+                    // Sleep opacity is 0 by design; while editing that
+                    // state with the layer selected, show particles faintly
+                    // so color/style edits are visible. Preview scrubbing
+                    // (previewValue set) keeps the true opacity.
+                    .opacity(selected && store.previewValue == nil ? max(st.opacity, 0.35) : st.opacity)
                     .allowsHitTesting(false)
             }
             if selected {
@@ -649,7 +653,14 @@ struct LEParticleControls: View {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 5), spacing: 8) {
                 ForEach(LEParticleSymbol.allCases) { sym in
                     Button {
+                        // Switching style adopts that style's light default
+                        // color (snow white, warm dot, pink heart...) unless
+                        // the user picked a custom color of their own.
+                        let cur = store.project.layers[index].effectiveParticleColorHex
                         store.project.layers[index].particleSymbol = sym
+                        if LEParticleSymbol.allDefaultColorHexes.contains(cur.uppercased()) {
+                            store.project.layers[index].colorHex = sym.defaultColorHex
+                        }
                         store.saveNow()
                     } label: {
                         VStack(spacing: 4) {
@@ -674,7 +685,7 @@ struct LEParticleControls: View {
                 Button("选自定义粒子图") { onReplaceImage(layer.id) }
             }
             ColorPicker("粒子颜色", selection: Binding(
-                get: { Color(hex: layer.colorHex) },
+                get: { Color(hex: layer.effectiveParticleColorHex) },
                 set: { store.project.layers[index].colorHex = $0.hexString; store.saveNow() }))
             LENumberRow(title: "数量/秒", value: binding(\.birthRate), range: 1...120)
             LENumberRow(title: "速度", value: binding(\.particleVelocity), range: 0...400)
@@ -987,7 +998,7 @@ struct LEParticlePreview: View {
                 let spread = layer.emissionSpread * Double.pi / 180
                 let speed = layer.particleVelocity * scale
                 let pSize = max(2, layer.particleSize * scale)
-                let color = Color(hex: layer.colorHex)
+                let color = Color(hex: layer.effectiveParticleColorHex)
                 for i in 0..<count {
                     let r1 = frac(sin(Double(i) * 127.1) * 43758.5453)
                     let r2 = frac(sin(Double(i) * 311.7) * 12543.1234)
@@ -1010,11 +1021,11 @@ struct LEParticlePreview: View {
                         ctx.opacity = 1
                     } else if layer.particleSymbol == .sparkle {
                         ctx.fill(Path(ellipseIn: rect), with: .color(color.opacity(alpha)))
-                    } else if let sym = Self.symbolImage(layer.particleSymbol, hex: layer.colorHex) {
-                        // Pre-tinted UIImage: drawing a bare SF Symbol image
-                        // in Canvas ignores the particle color and renders
-                        // dark on the dark canvas, so snow/heart/star looked
-                        // like "only one style" (the dot) existed.
+                    } else if let sym = Self.symbolImage(layer.particleSymbol, hex: layer.effectiveParticleColorHex) {
+                        // Baked-color bitmap: withTintColor only attaches a
+                        // tint attribute that Canvas ignores for template
+                        // symbols, rendering them black (cam5 snowflakes).
+                        // LEParticleGlyph writes the color into the pixels.
                         ctx.opacity = alpha
                         ctx.draw(Image(uiImage: sym), in: rect)
                         ctx.opacity = 1
@@ -1029,12 +1040,11 @@ struct LEParticlePreview: View {
 
     private static var symbolCache: [String: UIImage] = [:]
     static func symbolImage(_ sym: LEParticleSymbol, hex: String) -> UIImage? {
-        let key = sym.rawValue + hex
+        // Cache key includes the color, so picker changes re-bake at once.
+        let key = sym.rawValue + hex.uppercased()
         if let hit = symbolCache[key] { return hit }
-        let cfg = UIImage.SymbolConfiguration(pointSize: 64, weight: .regular)
-        guard let img = UIImage(systemName: sym.sfName, withConfiguration: cfg) else { return nil }
-        let tinted = img.withTintColor(UIColor(hex: hex), renderingMode: .alwaysOriginal)
-        symbolCache[key] = tinted
-        return tinted
+        guard let baked = LEParticleGlyph.baked(symbol: sym, color: UIColor(hex: hex), pointSize: 64) else { return nil }
+        symbolCache[key] = baked
+        return baked
     }
 }
