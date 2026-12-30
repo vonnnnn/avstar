@@ -448,14 +448,6 @@ struct LELayersSheet: View {
                 }
             }
             .overlay {
-                if store.guideX {
-                    Rectangle().fill(Color.accentColor).frame(width: 1.5, height: h)
-                        .position(x: 215 * scale, y: h / 2).allowsHitTesting(false)
-                }
-                if store.guideY {
-                    Rectangle().fill(Color.accentColor).frame(width: w, height: 1.5)
-                        .position(x: w / 2, y: 466 * scale).allowsHitTesting(false)
-                }
                 if store.project.layers.isEmpty {
                     Text("还没有图层").foregroundStyle(.secondary)
                 }
