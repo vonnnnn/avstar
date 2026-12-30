@@ -102,6 +102,8 @@ final class LEStore: ObservableObject {
     @Published var selectedID: UUID?
     @Published var editState: LEEditState = .locked
     @Published var previewValue: Double? = nil
+    @Published var guideX = false
+    @Published var guideY = false
     private var saveWork: DispatchWorkItem?
     private var imageCache: [String: UIImage] = [:]
 
@@ -187,7 +189,18 @@ final class LEStore: ObservableObject {
 
     @discardableResult
     func storeImage(data: Data) -> String? {
-        guard let img = UIImage(data: data) else { return nil }
+        guard let raw = UIImage(data: data) else { return nil }
+        // Downscale big photos so dragging re-renders stay smooth.
+        let maxSide: CGFloat = 1600
+        let longest = max(raw.size.width, raw.size.height)
+        let img: UIImage
+        if longest > maxSide {
+            let f = maxSide / longest
+            let size = CGSize(width: raw.size.width * f, height: raw.size.height * f)
+            img = UIGraphicsImageRenderer(size: size).image { _ in
+                raw.draw(in: CGRect(origin: .zero, size: size))
+            }
+        } else { img = raw }
         try? FileManager.default.createDirectory(at: Self.imagesDir, withIntermediateDirectories: true)
         let name = UUID().uuidString + ".png"
         let url = Self.imagesDir.appendingPathComponent(name)
@@ -203,7 +216,7 @@ final class LEStore: ObservableObject {
         let w = 320.0
         let h = min(760.0, w * Double(aspect))
         // All three states start identical: a new layer never flies in.
-        let base = LELayerState(x: 215, y: 500, w: w, h: h, rotation: 0, opacity: 1)
+        let base = LELayerState(x: 215, y: 466, w: w, h: h, rotation: 0, opacity: 1)
         var layer = LELayerItem(name: "图片 \(project.layers.filter { $0.kind == .image }.count + 1)",
                               kind: .image, sleep: base, locked: base, unlock: base)
         layer.imageFile = file
@@ -219,7 +232,7 @@ final class LEStore: ObservableObject {
 
     func addText() {
         previewValue = nil
-        let base = LELayerState(x: 215, y: 480, w: 340, h: 90, rotation: 0, opacity: 1)
+        let base = LELayerState(x: 215, y: 466, w: 340, h: 90, rotation: 0, opacity: 1)
         var layer = LELayerItem(name: "文字", kind: .text,
                               sleep: base, locked: base, unlock: base)
         layer.text = "文字"
@@ -229,7 +242,7 @@ final class LEStore: ObservableObject {
 
     func addShape() {
         previewValue = nil
-        let base = LELayerState(x: 215, y: 520, w: 280, h: 280, rotation: 0, opacity: 1)
+        let base = LELayerState(x: 215, y: 466, w: 280, h: 280, rotation: 0, opacity: 1)
         var layer = LELayerItem(name: "形状", kind: .shape,
                               sleep: base, locked: base, unlock: base)
         layer.colorHex = "#2563EB"; layer.color2Hex = "#7C3AED"
@@ -259,6 +272,15 @@ final class LEStore: ObservableObject {
         let j = i + offset
         guard project.layers.indices.contains(j) else { return }
         project.layers.swapAt(i, j)
+    }
+
+    func centerSelected(horizontal: Bool, vertical: Bool) {
+        previewValue = nil
+        guard let i = selectedIndex else { return }
+        var v = project.layers[i].state(editState)
+        if horizontal { v.x = 215 }
+        if vertical { v.y = 466 }
+        project.layers[i].setState(editState, v)
     }
 
     func copyCurrentStateToOthers() {

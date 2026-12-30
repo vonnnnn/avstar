@@ -164,12 +164,22 @@ struct LECanvasView: View {
             let h = 932 * scale
             ZStack {
                 Color(hex: store.project.bgHex)
+                    .contentShape(Rectangle())
+                    .onTapGesture { store.selectedID = nil }
                 ForEach(store.project.layers.filter { !$0.foreground }) { layer in
                     if !layer.hidden { LELayerView(store: store, layer: layer, scale: scale) }
                 }
                 clockOverlay(scale: scale)
                 ForEach(store.project.layers.filter { $0.foreground }) { layer in
                     if !layer.hidden { LELayerView(store: store, layer: layer, scale: scale) }
+                }
+                if store.guideX {
+                    Rectangle().fill(Color.accentColor).frame(width: 1.5, height: h)
+                        .position(x: 215 * scale, y: h / 2).allowsHitTesting(false)
+                }
+                if store.guideY {
+                    Rectangle().fill(Color.accentColor).frame(width: w, height: 1.5)
+                        .position(x: w / 2, y: 466 * scale).allowsHitTesting(false)
                 }
                 if store.project.layers.isEmpty {
                     Button(action: onAddLayer) {
@@ -188,8 +198,6 @@ struct LECanvasView: View {
             .overlay(RoundedRectangle(cornerRadius: 28 * scale + 8)
                 .stroke(Color.primary.opacity(0.12), lineWidth: 1))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .onTapGesture { store.selectedID = nil }
         }
     }
 
@@ -236,10 +244,13 @@ struct LELayerView: View {
         content
             .frame(width: max(4, st.w * scale), height: max(4, st.h * scale))
             .clipped()
-            .contentShape(Rectangle())
+            .contentShape(Rectangle().inset(by: -16))
             .opacity(st.opacity)
-            .onTapGesture { store.selectedID = layer.id }
             .gesture(dragGesture)
+            .simultaneousGesture(TapGesture(count: 2).onEnded {
+                store.selectedID = layer.id
+                store.centerSelected(horizontal: true, vertical: true)
+            })
             .simultaneousGesture(pinchGesture)
             .simultaneousGesture(rotateGesture)
             .overlay {
@@ -270,10 +281,11 @@ struct LELayerView: View {
             .offset(x: 13, y: 13)
             .contentShape(Circle().inset(by: -10))
             .highPriorityGesture(
-                DragGesture(minimumDistance: 1)
+                DragGesture(minimumDistance: 0, coordinateSpace: .global)
                     .onChanged { value in
                         store.selectedID = layer.id
-                        if resizeStart == nil { resizeStart = st }
+                        store.previewValue = nil
+                        if resizeStart == nil { resizeStart = current.state(store.editState) }
                         guard let start = resizeStart else { return }
                         update {
                             $0.w = max(10, start.w + value.translation.width / scale)
@@ -319,24 +331,39 @@ struct LELayerView: View {
     }
 
     private var dragGesture: some Gesture {
-        DragGesture(minimumDistance: 2)
+        // coordinateSpace .global is essential: with the default local space
+        // the space moves with the layer, so translation feeds back on
+        // itself and the layer lags/jitters instead of tracking the finger.
+        DragGesture(minimumDistance: 0, coordinateSpace: .global)
             .onChanged { value in
                 store.selectedID = layer.id
-                if dragStart == nil { dragStart = st }
+                store.previewValue = nil
+                guard pinchStart == nil, rotateStart == nil else { return }
+                if dragStart == nil { dragStart = current.state(store.editState) }
                 guard let start = dragStart else { return }
-                update {
-                    $0.x = start.x + value.translation.width / scale
-                    $0.y = start.y + value.translation.height / scale
-                }
+                var nx = start.x + value.translation.width / scale
+                var ny = start.y + value.translation.height / scale
+                let snap = 10.0 / scale
+                store.guideX = abs(nx - 215) < snap
+                store.guideY = abs(ny - 466) < snap
+                if store.guideX { nx = 215 }
+                if store.guideY { ny = 466 }
+                update { $0.x = nx; $0.y = ny }
             }
-            .onEnded { _ in dragStart = nil }
+            .onEnded { _ in
+                dragStart = nil
+                store.guideX = false
+                store.guideY = false
+            }
     }
 
     private var pinchGesture: some Gesture {
         MagnificationGesture()
             .onChanged { value in
                 store.selectedID = layer.id
-                if pinchStart == nil { pinchStart = st }
+                store.previewValue = nil
+                dragStart = nil; store.guideX = false; store.guideY = false
+                if pinchStart == nil { pinchStart = current.state(store.editState) }
                 guard let start = pinchStart else { return }
                 let f = max(0.1, min(6, value))
                 update {
@@ -351,7 +378,9 @@ struct LELayerView: View {
         RotationGesture()
             .onChanged { value in
                 store.selectedID = layer.id
-                if rotateStart == nil { rotateStart = st }
+                store.previewValue = nil
+                dragStart = nil; store.guideX = false; store.guideY = false
+                if rotateStart == nil { rotateStart = current.state(store.editState) }
                 guard let start = rotateStart else { return }
                 update { $0.rotation = start.rotation + value.degrees }
             }
@@ -419,6 +448,14 @@ struct LELayersSheet: View {
                 }
             }
             .overlay {
+                if store.guideX {
+                    Rectangle().fill(Color.accentColor).frame(width: 1.5, height: h)
+                        .position(x: 215 * scale, y: h / 2).allowsHitTesting(false)
+                }
+                if store.guideY {
+                    Rectangle().fill(Color.accentColor).frame(width: w, height: 1.5)
+                        .position(x: w / 2, y: 466 * scale).allowsHitTesting(false)
+                }
                 if store.project.layers.isEmpty {
                     Text("还没有图层").foregroundStyle(.secondary)
                 }
@@ -486,6 +523,13 @@ struct LEInspectorSheet: View {
                     Slider(value: stateBinding(\.opacity, index: i), in: 0...1)
                     Text("\(Int(layer.state(store.editState).opacity * 100))%")
                         .monospacedDigit().frame(width: 44, alignment: .trailing)
+                }
+                HStack {
+                    Button("水平置中") { store.centerSelected(horizontal: true, vertical: false) }
+                    Spacer()
+                    Button("垂直置中") { store.centerSelected(horizontal: false, vertical: true) }
+                    Spacer()
+                    Button("完全置中") { store.centerSelected(horizontal: true, vertical: true) }
                 }
                 Button("复制当前状态到其他状态") { store.copyCurrentStateToOthers() }
             }
