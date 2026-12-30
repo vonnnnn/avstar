@@ -19,6 +19,7 @@ struct LayerEditorView: View {
     @State private var showAddMenu = false
     @State private var showPhotoPicker = false
     @State private var playing = false
+    @State private var confirmDelete = false
 
     var body: some View {
             VStack(spacing: 10) {
@@ -57,6 +58,12 @@ struct LayerEditorView: View {
             }
             .confirmationDialog("载入示例会替换当前项目", isPresented: $confirmSample, titleVisibility: .visible) {
                 Button("载入示例", role: .destructive) { store.loadSample() }
+                Button("取消", role: .cancel) {}
+            }
+            .confirmationDialog("删除选中图层？", isPresented: $confirmDelete, titleVisibility: .visible) {
+                Button("删除图层", role: .destructive) {
+                    if let id = store.selectedID { store.delete(id) }
+                }
                 Button("取消", role: .cancel) {}
             }
             .confirmationDialog("添加图层", isPresented: $showAddMenu, titleVisibility: .visible) {
@@ -139,6 +146,9 @@ struct LayerEditorView: View {
             Button { store.addEmitter() } label: { toolLabel("sparkles", "粒子") }
             Button { showLayers = true } label: { toolLabel("square.3.layers.3d", "图层") }
             Button { store.previewValue = nil; showInspector = true } label: { toolLabel("slider.horizontal.3", "属性") }
+                .disabled(store.selectedID == nil)
+            Button { confirmDelete = true } label: { toolLabel("trash", "删除") }
+                .foregroundStyle(.red)
                 .disabled(store.selectedID == nil)
         }
         .padding(.horizontal, 8)
@@ -265,8 +275,29 @@ struct LELayerView: View {
             .overlay(alignment: .bottomTrailing) {
                 if selected { resizeHandle }
             }
+            .overlay(alignment: .topTrailing) {
+                if selected { deleteBadge }
+            }
             .rotationEffect(.degrees(st.rotation))
             .position(x: st.x * scale, y: st.y * scale)
+    }
+
+    // Visible delete affordance on the selected layer: deletion used to
+    // exist only as a hidden list swipe and a buried inspector button.
+    private var deleteBadge: some View {
+        Button {
+            store.delete(layer.id)
+        } label: {
+            Image(systemName: "trash.fill")
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 26, height: 26)
+                .background(Color.red, in: Circle())
+                .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
+        }
+        .buttonStyle(.plain)
+        .offset(x: 13, y: -13)
+        .contentShape(Circle().inset(by: -10))
     }
 
     // Single-finger corner handle: drag to resize width/height directly.
@@ -412,14 +443,45 @@ struct LELayersSheet: View {
                             Text("时间上层").font(.caption).foregroundStyle(.secondary)
                         }
                         Button {
-                            toggleHidden(layer.id)
+                            store.toggleHidden(layer.id)
                         } label: {
                             Image(systemName: layer.hidden ? "eye.slash" : "eye")
+                        }
+                        .buttonStyle(.borderless)
+                        Button {
+                            store.duplicate(layer.id)
+                        } label: {
+                            Image(systemName: "plus.square.on.square")
+                        }
+                        .buttonStyle(.borderless)
+                        Button(role: .destructive) {
+                            store.delete(layer.id)
+                        } label: {
+                            Image(systemName: "trash")
+                                .foregroundStyle(.red)
                         }
                         .buttonStyle(.borderless)
                     }
                     .contentShape(Rectangle())
                     .onTapGesture { store.selectedID = layer.id }
+                    .contextMenu {
+                        Button { store.duplicate(layer.id) } label: {
+                            Label("复制", systemImage: "plus.square.on.square")
+                        }
+                        Button { store.toggleHidden(layer.id) } label: {
+                            Label(layer.hidden ? "显示" : "隐藏",
+                                  systemImage: layer.hidden ? "eye" : "eye.slash")
+                        }
+                        Button { store.move(layer.id, by: 1) } label: {
+                            Label("上移一层", systemImage: "chevron.up")
+                        }
+                        Button { store.move(layer.id, by: -1) } label: {
+                            Label("下移一层", systemImage: "chevron.down")
+                        }
+                        Button(role: .destructive) { store.delete(layer.id) } label: {
+                            Label("删除", systemImage: "trash")
+                        }
+                    }
                     .swipeActions(edge: .trailing) {
                         Button(role: .destructive) { store.delete(layer.id) } label: {
                             Label("删除", systemImage: "trash")
@@ -442,6 +504,7 @@ struct LELayersSheet: View {
                     var reversed = Array(store.project.layers.reversed())
                     reversed.move(fromOffsets: from, toOffset: to)
                     store.project.layers = Array(reversed.reversed())
+                    store.saveNow()
                 }
             }
             .navigationTitle("图层")
@@ -463,10 +526,6 @@ struct LELayersSheet: View {
 
     private func icon(_ kind: LELayerKind) -> String {
         switch kind { case .image: return "photo"; case .text: return "textformat"; case .shape: return "square.on.circle"; case .emitter: return "sparkles" }
-    }
-    private func toggleHidden(_ id: UUID) {
-        guard let i = store.project.layers.firstIndex(where: { $0.id == id }) else { return }
-        store.project.layers[i].hidden.toggle()
     }
 }
 
@@ -493,22 +552,45 @@ struct LEInspectorSheet: View {
         .presentationDetents([.medium, .large])
     }
 
+    // Index-based bindings must survive the layer being deleted while the
+    // sheet dismisses: fall back to the captured value instead of indexing
+    // out of range (deleting the last layer used to risk a crash here).
     private func binding<T>(_ keyPath: WritableKeyPath<LELayerItem, T>, index: Int) -> Binding<T> {
-        Binding(get: { store.project.layers[index][keyPath: keyPath] },
-                set: { store.project.layers[index][keyPath: keyPath] = $0 })
+        let fallback = store.project.layers[index][keyPath: keyPath]
+        return Binding(get: {
+                            guard store.project.layers.indices.contains(index) else { return fallback }
+                            return store.project.layers[index][keyPath: keyPath]
+                        },
+                       set: {
+                            guard store.project.layers.indices.contains(index) else { return }
+                            store.project.layers[index][keyPath: keyPath] = $0
+                        })
     }
     private func stateBinding(_ keyPath: WritableKeyPath<LELayerState, Double>, index: Int) -> Binding<Double> {
-        Binding(get: { store.project.layers[index].state(store.editState)[keyPath: keyPath] },
-                set: {
-                    var v = store.project.layers[index].state(store.editState)
-                    v[keyPath: keyPath] = $0
-                    store.project.layers[index].setState(store.editState, v)
-                })
+        let fallback = store.project.layers[index].state(store.editState)[keyPath: keyPath]
+        return Binding(get: {
+                            guard store.project.layers.indices.contains(index) else { return fallback }
+                            return store.project.layers[index].state(store.editState)[keyPath: keyPath]
+                        },
+                       set: {
+                            guard store.project.layers.indices.contains(index) else { return }
+                            var v = store.project.layers[index].state(store.editState)
+                            v[keyPath: keyPath] = $0
+                            store.project.layers[index].setState(store.editState, v)
+                        })
     }
 
     @ViewBuilder private func form(index i: Int) -> some View {
         let layer = store.project.layers[i]
         Form {
+            Section {
+                Button("复制图层") { store.duplicate(layer.id) }
+                Button("删除图层", role: .destructive) {
+                    store.delete(layer.id)
+                    dismiss()
+                }
+            }
+
             Section("\(store.editState.title)状态") {
                 LENumberRow(title: "X", value: stateBinding(\.x, index: i), range: -215...645)
                 LENumberRow(title: "Y", value: stateBinding(\.y, index: i), range: -200...1132)
@@ -597,19 +679,21 @@ struct LEInspectorSheet: View {
                 }
             }
 
-            Section {
-                Button("复制图层") { store.duplicate(layer.id) }
-                Button("删除图层", role: .destructive) {
-                    store.delete(layer.id)
-                    dismiss()
-                }
-            }
         }
     }
 
     private func colorBinding(_ keyPath: WritableKeyPath<LELayerItem, String>, index: Int) -> Binding<Color> {
-        Binding(get: { Color(hex: store.project.layers[index][keyPath: keyPath]) },
-                set: { store.project.layers[index][keyPath: keyPath] = $0.hexString })
+        let fallback = store.project.layers[index][keyPath: keyPath]
+        return Binding(get: {
+                            guard store.project.layers.indices.contains(index) else {
+                                return Color(hex: fallback)
+                            }
+                            return Color(hex: store.project.layers[index][keyPath: keyPath])
+                        },
+                       set: {
+                            guard store.project.layers.indices.contains(index) else { return }
+                            store.project.layers[index][keyPath: keyPath] = $0.hexString
+                        })
     }
 }
 

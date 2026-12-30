@@ -318,11 +318,22 @@ final class LEStore: ObservableObject {
         }
         project.layers.insert(copy, at: i + 1)
         selectedID = copy.id
+        saveNow()
     }
 
     func delete(_ id: UUID) {
         project.layers.removeAll { $0.id == id }
         if selectedID == id { selectedID = project.layers.last?.id }
+        previewValue = nil
+        // Persist immediately: the debounced save alone could resurrect
+        // the layer if the app is killed within the debounce window.
+        saveNow()
+    }
+
+    func toggleHidden(_ id: UUID) {
+        guard let i = project.layers.firstIndex(where: { $0.id == id }) else { return }
+        project.layers[i].hidden.toggle()
+        saveNow()
     }
 
     func move(_ id: UUID, by offset: Int) {
@@ -330,6 +341,7 @@ final class LEStore: ObservableObject {
         let j = i + offset
         guard project.layers.indices.contains(j) else { return }
         project.layers.swapAt(i, j)
+        saveNow()
     }
 
     func centerSelected(horizontal: Bool, vertical: Bool) {
